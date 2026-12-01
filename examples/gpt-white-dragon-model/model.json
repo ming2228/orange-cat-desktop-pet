@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "name": "GPT娘 · 白龙（坐姿重制版）",
+  "forward": "+Z",
+  "scale": 1,
+  "workstationScale": 0.80,
+  "seat": "Seat",
+  "arms": {
+    "left": {
+      "shoulder": "L_Shoulder",
+      "elbow": "L_Elbow",
+      "wrist": "L_Wrist",
+      "contact": "L_Contact",
+      "followForearm": true
+    },
+    "right": {
+      "shoulder": "R_Shoulder",
+      "elbow": "R_Elbow",
+      "wrist": "R_Wrist",
+      "contact": "R_Contact",
+      "followForearm": true
+    }
+  },
+  "animations": {
+    "idle": "Idle"
+  }
+}

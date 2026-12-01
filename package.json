@@ -1,0 +1,22 @@
+{
+  "name": "orange-cat-desktop-pet",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "build": "vite build",
+    "build:macos:signed": "sh scripts/build-macos-signed.sh",
+    "build:macos:local": "sh scripts/build-macos-local.sh",
+    "test": "node --test",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.12.1",
+    "three": "^0.183.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.1",
+    "vite": "^7.2.2"
+  }
+}

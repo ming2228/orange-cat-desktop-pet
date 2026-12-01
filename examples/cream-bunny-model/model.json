@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "name": "奶油兔",
+  "forward": "+Z",
+  "scale": 1,
+  "seat": "Seat",
+  "arms": {
+    "left": {
+      "shoulder": "L_Shoulder",
+      "elbow": "L_Elbow",
+      "wrist": "L_Wrist",
+      "contact": "L_Contact"
+    },
+    "right": {
+      "shoulder": "R_Shoulder",
+      "elbow": "R_Elbow",
+      "wrist": "R_Wrist",
+      "contact": "R_Contact"
+    }
+  },
+  "animations": {
+    "idle": "Idle"
+  }
+}

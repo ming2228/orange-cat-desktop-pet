@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>橘猫桌宠</title>
+  </head>
+  <body>
+    <main id="pet" aria-label="正在操作鼠标和键盘的 3D 橘猫"></main>
+    <div id="position-controls" hidden>
+      <span id="position-handle" data-tauri-drag-region>按住拖动</span>
+      <button id="finish-position" type="button">完成</button>
+      <span id="position-error" role="alert" hidden>位置保存失败，请重试。</span>
+    </div>
+    <p id="render-error" role="alert" hidden>无法开启 WebGL 2。请检查这个窗口的图形渲染支持。</p>
+    <script type="module" src="/src/main.mjs"></script>
+  </body>
+</html>
