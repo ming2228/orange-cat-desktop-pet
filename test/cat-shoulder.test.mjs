@@ -35,15 +35,14 @@ test('both front legs start inside the torso at rest and throughout long reaches
 
   for (const [index, side] of [-1, 1].entries()) {
     const rest = new Vector3(side * 0.74, 0.54, 0.51);
-    const arm = makeArm(cat.body, cat.shoulders[index], rest, side);
-    const limb = cat.body.children.at(-1).geometry;
-    const vertices = limb.getAttribute('position');
-    // The third corner of the first triangle starts the second ring.
-    const rootSize = limb.index.getX(2);
     const targets = [rest, new Vector3(side * 1.85, 0.44, 1.40), new Vector3(-side * 2.40, 0.38, 0.36)];
     let baseline;
     for (const target of targets) {
-      arm.follow(target, 1);
+      makeArm(cat.body, cat.shoulders[index], target, side);
+      const limb = cat.body.children.at(-1).geometry;
+      const vertices = limb.getAttribute('position');
+      // The third corner of the first triangle starts the second ring.
+      const rootSize = limb.index.getX(2);
       const root = [];
       for (let i = 0; i < rootSize; i += 1) {
         vertex.fromBufferAttribute(vertices, i).applyMatrix4(cat.body.matrixWorld);
@@ -55,6 +54,7 @@ test('both front legs start inside the torso at rest and throughout long reaches
       }
       if (baseline) assert.deepEqual(root, baseline, 'paw movement should not rotate the shoulder opening');
       baseline = root;
+      cat.body.remove(...cat.body.children.slice(-2));
     }
   }
   material.dispose();

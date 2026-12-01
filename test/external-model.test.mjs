@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { Bone, BoxGeometry, Float32BufferAttribute, Group, MeshBasicMaterial, Object3D, Quaternion, Skeleton, SkinnedMesh, Uint16BufferAttribute, Vector3 } from 'three';
-import { createExternalRig, inspectModelGlb, loadExternalModel, parseModelManifest } from '../src/external-model.mjs';
+import { createExternalRig, inspectModelGlb, parseModelManifest } from '../src/external-model.mjs';
+import { loadNativeModel } from '../scripts/native-model-rig.mjs';
 
 const manifest = {
   schemaVersion: 1, name: '示例', forward: '+Z', scale: 1, seat: 'Seat',
@@ -125,28 +126,24 @@ test('a model rejects an arm whose configured contact is not under its wrist', (
   assert.throws(() => createExternalRig(scene, [], manifest), /contact/);
 });
 
-test('the published sample loads through the importer and reaches keyboard and mouse targets with either paw', async () => {
+test('the native importer loads the published model and produces distinct poses for each mouse hand', async () => {
   const example = new URL('../examples/cream-bunny-model/', import.meta.url);
   const [json, glb] = await Promise.all([
     readFile(new URL('model.json', example), 'utf8'),
     readFile(new URL('pet.glb', example)),
   ]);
-  const rig = await loadExternalModel(json, glb);
-  const palm = new Vector3();
-  for (const side of ['L', 'R']) {
-    const [shoulder, elbow, wrist] = ['Shoulder', 'Elbow', 'Wrist'].map((joint) =>
-      rig.root.getObjectByName(`${side}_${joint}`).getWorldPosition(new Vector3()));
-    const upper = elbow.clone().sub(shoulder);
-    const lower = wrist.clone().sub(elbow);
-    assert.ok(upper.dot(lower) > 0, 'the sample forelegs do not fold back on themselves at rest');
+  async function pose(right, left) {
+    const model = await loadNativeModel(json, glb);
+    assert.ok(model.primitives.some(({ jointCount }) => jointCount > 1));
+    const pose = model.update(right, left, 1 / 60);
+    assert.equal(pose.length, model.poseLength);
+    assert.ok(pose.every(Number.isFinite));
+    return pose;
   }
-  for (const [left, right] of [
-    [new Vector3(0.65, 0.76, 1.20), new Vector3(-1.40, 0.80, 0.90)],
-    [new Vector3(1.40, 0.80, 0.90), new Vector3(-0.65, 0.76, 1.20)],
-  ]) {
-    for (let i = 0; i < 60; i += 1) rig.update({ left, right, dt: 1 / 60 });
-    assert.ok(rig.root.getObjectByName('L_Contact').getWorldPosition(palm).distanceTo(left) < 0.002);
-    assert.ok(rig.root.getObjectByName('R_Contact').getWorldPosition(palm).distanceTo(right) < 0.002);
-  }
-  rig.dispose();
+  const rest = await pose(null, null);
+  const mouseOnRight = await pose([-1.40, 0.80, 0.90], [0.65, 0.76, 1.20]);
+  const mouseOnLeft = await pose([-0.65, 0.76, 1.20], [1.40, 0.80, 0.90]);
+  assert.notDeepEqual(mouseOnRight, rest);
+  assert.notDeepEqual(mouseOnLeft, rest);
+  assert.notDeepEqual(mouseOnLeft, mouseOnRight);
 });

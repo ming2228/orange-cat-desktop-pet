@@ -86,7 +86,6 @@ function makeLimbGeometry(outward) {
 }
 
 export function makeArm(parent, shoulder, restingPaw, outward) {
-  const pawWorld = restingPaw.clone();
   const pawLocal = parent.worldToLocal(restingPaw.clone());
   const paw = makePaw(parent, pawLocal);
   const geometry = makeLimbGeometry(outward);
@@ -164,15 +163,4 @@ export function makeArm(parent, shoulder, restingPaw, outward) {
   }
 
   updateLimb();
-  return {
-    follow(target, factor) {
-      // Smooth in world space so the paw can stay on a key while the body leans.
-      const settled = pawWorld.distanceToSquared(target) < 1e-9;
-      pawWorld.lerp(target, settled ? 1 : factor);
-      parent.worldToLocal(pawLocal.copy(pawWorld));
-      if (paw.position.equals(pawLocal)) return;
-      paw.position.copy(pawLocal);
-      updateLimb();
-    },
-  };
 }

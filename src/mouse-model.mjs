@@ -137,29 +137,10 @@ export function makeMouseModel(parent, padHeight) {
   parent.add(mouse);
 
   const controls = [
-    { mask: 1, label: 'Left Click', target: left, travel: 0.031 },
-    { mask: 2, label: 'Right Click', target: right, travel: 0.031 },
-    { mask: 4, label: 'Middle Click', target: wheel, travel: 0.039 },
+    { mask: 1, label: 'Left Click', target: left },
+    { mask: 2, label: 'Right Click', target: right },
+    { mask: 4, label: 'Middle Click', target: wheel },
   ];
-  const restingHeights = controls.map(({ target }) => target.position.y);
-  const restingContact = crown(0, -0.12) + 0.122;
-  const pawContact = new THREE.Vector3(0, restingContact, -0.12);
-
-  function setButtons(pressed, dt) {
-    let active = 0;
-    let contactX = 0;
-    for (const [index, { mask, target, travel }] of controls.entries()) {
-      const down = Boolean(pressed & mask);
-      const height = restingHeights[index] - (down ? travel : 0);
-      target.position.y = THREE.MathUtils.damp(target.position.y, height, 42, dt);
-      if (down) {
-        active += 1;
-        contactX += target.position.x;
-      }
-    }
-    pawContact.set(active ? contactX * 0.68 / active : 0, restingContact - (active ? 0.031 : 0),
-      active ? -0.045 : -0.12);
-  }
-
-  return { mouse, controls, setButtons, pawContact };
+  const pawContact = new THREE.Vector3(0, crown(0, -0.12) + 0.122, -0.12);
+  return { mouse, controls, pawContact };
 }

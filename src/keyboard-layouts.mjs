@@ -9,7 +9,7 @@ const compactRows = [
   [['ControlLeft', '⌃', 1.2], ['AltLeft', '⌥', 1.1], ['MetaLeft', '⌘', 1.3], ['Space', '', 4.4], ['MetaRight', '⌘', 1.3], ['AltRight', '⌥', 1.1], ['ControlRight', '⌃'], ['ArrowLeft', '←'], ['ArrowDown', '↓'], ['ArrowUp', '↑'], ['ArrowRight', '→']],
 ];
 
-function addRow(keys, row, start, z, unit, padding, depth) {
+export function addRow(keys, row, start, z, unit, padding, depth) {
   let edge = start;
   for (const [code, label, width = 1, rows = 1] of row) {
     keys.push({
@@ -32,14 +32,14 @@ function compactLayout() {
   return { width: 2.69, depth: 1.15, keys };
 }
 
-const mainRows = [
+export const mainRows = [
   [['Backquote', '\u0060'], ...digits, ['Minus', '−'], ['Equal', '='], ['Backspace', '⌫', 2]],
   [['Tab', '⇥', 1.5], ...letters('QWERTYUIOP'), ['BracketLeft', '['], ['BracketRight', ']'], ['Backslash', '\\', 1.5]],
   [['CapsLock', '⇪', 1.75], ...letters('ASDFGHJKL'), ['Semicolon', ';'], ['Quote', "'"], ['Enter', '↵', 2.25]],
   [['ShiftLeft', '⇧', 2.25], ...letters('ZXCVBNM'), ['Comma', ','], ['Period', '.'], ['Slash', '/'], ['ShiftRight', '⇧', 2.75]],
   [['ControlLeft', '⌃', 1.25], ['MetaLeft', '⌘', 1.25], ['AltLeft', '⌥', 1.25], ['Space', '', 6.25], ['AltRight', '⌥', 1.25], ['MetaRight', '⌘', 1.25], ['ContextMenu', 'Menu', 1.25], ['ControlRight', '⌃', 1.25]],
 ];
-const numberPad = [
+export const numberPad = [
   [['NumLock', 'Num'], ['NumpadDivide', '/'], ['NumpadMultiply', '×'], ['NumpadSubtract', '−']],
   [['Numpad7', '7'], ['Numpad8', '8'], ['Numpad9', '9'], ['NumpadAdd', '+', 1, 2]],
   [['Numpad4', '4'], ['Numpad5', '5'], ['Numpad6', '6']],

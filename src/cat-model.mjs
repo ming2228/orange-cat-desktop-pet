@@ -111,11 +111,6 @@ function marking(parent, front, points, width) {
   surfacePatch(parent, stripe, outer.concat(inner.reverse().slice(1, -1)), curve.getPoint(0.5), front);
 }
 
-function earTwitch(age, duration) {
-  if (age < 0 || age >= duration) return 0;
-  return Math.sin(Math.PI * age / duration) ** 2;
-}
-
 function makeEar(head, side) {
   const silhouette = new THREE.Shape();
   silhouette.moveTo(-0.30, 0);
@@ -139,27 +134,6 @@ function makeEar(head, side) {
   lining.position.set(0, 0.058, 0.183);
   curvedLine(ear, softPink, [[-0.11, 0.12, 0.204], [-0.067, 0.22, 0.217], [0.036, 0.35, 0.213]], 0.015);
   ellipsoid(ear, warmCream, -0.08, 0.10, 0.186, 0.109, 0.060, 0.036).rotation.z = 0.25;
-
-  const { clamp, damp } = THREE.MathUtils;
-  const idleOffset = side < 0 ? 0.8 : 3.9;
-  const pressDelay = side < 0 ? 0 : 0.048;
-  let lastPress = -Infinity;
-  let turn = 0;
-
-  return (time, dt, { mouseEngaged, mouseX, newKeys, newButtons }) => {
-    const pointer = mouseEngaged ? clamp(mouseX / 0.45, -1, 1) : 0;
-    turn = damp(turn, pointer * (pointer * side >= 0 ? 0.14 : 0.07), 9, dt);
-    if ((newKeys.length || newButtons) && time - lastPress >= 0.33) lastPress = time;
-
-    const press = earTwitch(time - lastPress - pressDelay, 0.26);
-    const idle = earTwitch((time + idleOffset) % 7.1, 0.29);
-    const sway = Math.sin(time * 1.55 + idleOffset);
-    ear.rotation.set(
-      0.025 * sway + 0.13 * press - 0.16 * idle,
-      restingYaw + turn + side * 0.075 * idle,
-      restingRoll + 0.018 * sway + side * (0.075 * press - 0.13 * idle),
-    );
-  };
 }
 
 function makeTail(body) {
@@ -203,7 +177,6 @@ function makeTail(body) {
   geometry.morphAttributes.position = [];
   geometry.morphAttributes.normal = [];
   const vertex = new THREE.Vector3();
-  const { damp, clamp } = THREE.MathUtils;
   for (const offset of [point(-0.33, 0.17, 0.20), point(0.08, -0.32, 0.14)]) {
     const offsets = new THREE.Float32BufferAttribute(new Float32Array(positions.count * 3), 3);
     const bentPositions = positions.clone();
@@ -229,27 +202,8 @@ function makeTail(body) {
     geometry.morphAttributes.normal.push(bentNormals);
   }
 
-  const fur = mesh(tail, geometry, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82 }));
-  let phase = 0;
-  let activity = 0;
-  let pointerLean = 0;
-  let lastFlick = -Infinity;
-  const flickDuration = 0.36;
-
-  function animate(time, dt, { mouseEngaged, mouseX, keys, newKeys, newButtons }) {
-    activity = damp(activity, mouseEngaged || keys.length ? 1 : 0, 5, dt);
-    phase += (1.70 + activity * 1.35) * dt;
-    pointerLean = damp(pointerLean, mouseEngaged ? clamp(mouseX / 0.5, -1, 1) * 0.10 : 0, 8, dt);
-    tail.rotation.y = Math.sin(phase) * (0.14 + 0.08 * activity) - pointerLean;
-
-    if ((newKeys.length || newButtons) && time - lastFlick >= flickDuration) lastFlick = time;
-    const age = (time - lastFlick) / flickDuration;
-    const flick = age < 1 ? Math.sin(Math.PI * age) ** 2 : 0;
-    fur.morphTargetInfluences[0] = Math.sin(phase - 0.60) * (0.46 + 0.17 * activity) + 0.34 * flick;
-    fur.morphTargetInfluences[1] = Math.sin(phase * 0.73 + 0.78) * 0.32 + 0.78 * flick;
-  }
-
-  return { tail, animate };
+  mesh(tail, geometry, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82 }));
+  return tail;
 }
 
 function makeTorso(body) {
@@ -364,10 +318,9 @@ function makeFace(head, front) {
 
 export function makeCat(parent) {
   const body = new THREE.Group();
-  const restingX = 0.045;
-  body.position.set(restingX, 0, -0.13);
+  body.position.set(0.045, 0, -0.13);
   parent.add(body);
-  const { tail, animate: animateTail } = makeTail(body);
+  const tail = makeTail(body);
   const torso = makeTorso(body);
   // Keep both arm openings in torso space so they move with the body.
   const shoulders = [-1, 1].map((side) =>
@@ -377,31 +330,12 @@ export function makeCat(parent) {
   head.position.set(0, 2.24, -0.32);
   head.scale.set(0.82, 0.87, 0.86);
   body.add(head);
-  const animateRightEar = makeEar(head, -1);
-  const animateLeftEar = makeEar(head, 1);
-  function animateEars(time, dt, frame) {
-    animateRightEar(time, dt, frame);
-    animateLeftEar(time, dt, frame);
-  }
+  makeEar(head, -1);
+  makeEar(head, 1);
   const front = shapedSurface(head, coat, 0.775,
     (y) => 0.99 * (1 - 0.060 * y + 0.080 * Math.exp(-((y + 0.31) ** 2) / 0.16)),
     (y) => 0.69 + 0.055 * Math.exp(-((y + 0.16) ** 2) / 0.24));
   makeFace(head, front);
   const eyes = makeEyes(head, front);
-  const { clamp, damp, smoothstep } = THREE.MathUtils;
-
-  function leanToward(target, shoulder, dt) {
-    const distance = target ? Math.hypot(
-      target.x - restingX - shoulder.x, target.z - body.position.z - shoulder.z,
-    ) : 0;
-    const reach = smoothstep(distance, 1.00, 2.42);
-    const across = target ? clamp((target.x - restingX) / 1.65, -1, 1) * reach : 0;
-    head.rotation.z = damp(head.rotation.z, -0.10 * across, 18, dt);
-    head.rotation.x = damp(head.rotation.x, 0.06 * reach, 18, dt);
-    body.rotation.x = damp(body.rotation.x, 0.17 * reach, 9, dt);
-    body.rotation.z = damp(body.rotation.z, -0.13 * across, 9, dt);
-    body.position.x = damp(body.position.x, restingX + 0.23 * across, 9, dt);
-  }
-
-  return { body, tail, head, eyes, shoulders, leanToward, animateTail, animateEars };
+  return { body, tail, head, eyes, shoulders };
 }

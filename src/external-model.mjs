@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 const MAX_MANIFEST = 64 * 1024;
 const MAX_GLB = 25 * 1024 * 1024;
@@ -9,6 +8,11 @@ const armRoles = ['shoulder', 'elbow', 'wrist', 'contact'];
 const sides = ['left', 'right'];
 const identifier = /^[A-Za-z0-9_]{1,64}$/;
 
+function modelValidationError(format, ...values) {
+  let index = 0;
+  const error = new Error(format.replace(/%@/g, () => values[index++]));
+  return Object.assign(error, { format, values });
+}
 export function parseModelManifest(text) {
   if (typeof text !== 'string' || new TextEncoder().encode(text).length > MAX_MANIFEST) {
     throw new Error('model.json 必须是 64 KiB 以内的 UTF-8 文本。');
@@ -85,24 +89,24 @@ export function inspectModelGlb(data) {
   return { bytes, document };
 }
 
-function verifyNodeNames(document, manifest) {
+export function verifyNodeNames(document, manifest) {
   const counts = new Map();
   for (const { name } of document.nodes ?? []) counts.set(name, (counts.get(name) ?? 0) + 1);
   for (const name of [manifest.seat, ...sides.flatMap((side) => armRoles.map((role) => manifest.arms[side][role]))]) {
-    if (counts.get(name) !== 1) throw new Error(`pet.glb 中必须有一个名为 ${name} 的节点。`);
+    if (counts.get(name) !== 1) throw modelValidationError('pet.glb 中必须有一个名为 %@ 的节点。', name);
   }
 }
 
 function readArm(scene, names, side) {
   const nodes = armRoles.map((role) => {
     const node = scene.getObjectByName(names[role]);
-    if (!node) throw new Error(`${side}.${role} 节点 ${names[role]} 不在默认场景中。`);
+    if (!node) throw modelValidationError('%@ 节点 %@ 不在默认场景中。', side + '.' + role, names[role]);
     return node;
   });
   const [shoulder, elbow, wrist, contact] = nodes;
   if (![shoulder, elbow, wrist].every((node) => node.isBone) ||
     elbow.parent !== shoulder || wrist.parent !== elbow || contact.parent !== wrist) {
-    throw new Error(`${side} 的 shoulder、elbow、wrist 必须是直接相连的骨骼，contact 必须直属 wrist。`);
+    throw modelValidationError('%@ 的 shoulder、elbow、wrist 必须是直接相连的骨骼，contact 必须直属 wrist。', side);
   }
   return nodes;
 }
@@ -126,7 +130,7 @@ function verifySkin(scene, arms) {
     }
   });
   if (unweighted.size) {
-    throw new Error(`前肢骨骼需要绑定网格权重：${[...unweighted].map((bone) => bone.name).join('、')}。`);
+    throw modelValidationError('前肢骨骼需要绑定网格权重：%@。', [...unweighted].map((bone) => bone.name).join('、'));
   }
 }
 
@@ -145,11 +149,11 @@ function makeArmSolver(nodes, side, followForearm) {
     const scale = node.getWorldScale(weightlessScale);
     if (!Number.isFinite(scale.x + scale.y + scale.z) || scale.x <= 0 || scale.y <= 0 || scale.z <= 0 ||
       Math.abs(scale.x - scale.y) > 0.001 * scale.x || Math.abs(scale.x - scale.z) > 0.001 * scale.x) {
-      throw new Error(`${side} 的前肢骨骼需要正数、等比缩放。`);
+      throw modelValidationError('%@ 的前肢骨骼需要正数、等比缩放。', side);
     }
   }
   if (!Number.isFinite(armLength) || Math.min(upper, lower) < 0.001) {
-    throw new Error(`${side} 的肩、肘、腕节点之间需要非零距离。`);
+    throw modelValidationError('%@ 的肩、肘、腕节点之间需要非零距离。', side);
   }
 
   const contactPosition = contact.getWorldPosition(new THREE.Vector3());
@@ -227,7 +231,7 @@ function makeArmSolver(nodes, side, followForearm) {
 function idleMixer(scene, clips, idleName, seat, arms) {
   if (!idleName) return null;
   const clip = clips.find(({ name }) => name === idleName);
-  if (!clip || !clip.tracks.length) throw new Error(`找不到待机动画 ${idleName}。`);
+  if (!clip || !clip.tracks.length) throw modelValidationError('找不到待机动画 %@。', idleName);
   const fixed = new Set();
   for (const control of [seat, ...arms.flat()]) {
     for (let node = control; node; node = node.parent) fixed.add(node.name);
@@ -269,7 +273,7 @@ function disposeScenes(scenes) {
 
 export function createExternalRig(scene, clips, manifest, scenes = [scene]) {
   const seat = scene.getObjectByName(manifest.seat);
-  if (!seat) throw new Error(`找不到坐姿标记 ${manifest.seat}。`);
+  if (!seat) throw modelValidationError('找不到坐姿标记 %@。', manifest.seat);
   const arms = sides.map((side) => readArm(scene, manifest.arms[side], side));
   for (const [index, nodes] of arms.entries()) {
     for (const control of [seat, arms[1 - index][0]]) {
@@ -320,25 +324,4 @@ export function createExternalRig(scene, clips, manifest, scenes = [scene]) {
       disposeScenes(scenes);
     },
   };
-}
-
-export async function loadExternalModel(manifestText, data) {
-  const manifest = parseModelManifest(manifestText);
-  const { bytes, document } = inspectModelGlb(data);
-  verifyNodeNames(document, manifest);
-  const manager = new THREE.LoadingManager();
-  manager.setURLModifier((url) => {
-    if (!url.startsWith('blob:')) throw new Error('外部模型只能读取自身文件中的资源。');
-    return url;
-  });
-  const parsed = await new GLTFLoader(manager).parseAsync(
-    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-      ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), '',
-  );
-  try {
-    return createExternalRig(parsed.scene, parsed.animations, manifest, parsed.scenes);
-  } catch (error) {
-    disposeScenes(parsed.scenes);
-    throw error;
-  }
 }

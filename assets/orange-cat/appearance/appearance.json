@@ -1,0 +1,46 @@
+{
+  "model": "orange-cat",
+  "defaultSkin": "orange",
+  "skins": [
+    {
+      "id": "orange",
+      "name": "橘猫"
+    },
+    {
+      "id": "black",
+      "name": "黑猫",
+      "texture": "black.png"
+    },
+    {
+      "id": "white",
+      "name": "白猫",
+      "texture": "white.png"
+    },
+    {
+      "id": "calico",
+      "name": "三花猫",
+      "texture": "calico.png"
+    }
+  ],
+  "components": [
+    {
+      "id": "headphones",
+      "name": "无麦耳机",
+      "parts": [
+        "headphones"
+      ],
+      "exclusiveGroup": "headphones",
+      "defaultVisible": false
+    },
+    {
+      "id": "headset",
+      "name": "有麦耳机",
+      "parts": [
+        "headphones",
+        "headphones-boom"
+      ],
+      "exclusiveGroup": "headphones",
+      "defaultVisible": false
+    }
+  ]
+}

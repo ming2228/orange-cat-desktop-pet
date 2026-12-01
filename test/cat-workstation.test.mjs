@@ -1,22 +1,26 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { Box3, Group, Vector3 } from 'three';
 import * as model from '../src/model.mjs';
-import { keyboardLayout } from '../src/keyboard-layouts.mjs';
+import { nativeKeyboardLayout, nativeKeyboardTypes } from '../scripts/native-keyboard-layouts.mjs';
 
-test('the tabletop supports every keyboard layout and mouse orientation', () => {
+test('the tabletop supports all exported keyboards and both mouse positions', async () => {
   const stage = new Group();
   const table = model.makeDesk(stage);
   const bounds = new Box3().setFromObject(table);
   const keyboard = new Group();
   const mousePad = model.makeMouse(stage).mousePad;
   const corner = new Vector3();
-  for (const type of ['64', '104', '108']) {
-    const { width, depth } = keyboardLayout(type);
-    for (const hand of ['left', 'right']) {
-      for (const orientation of ['normal', 'screen']) {
-        model.orientKeyboard(keyboard, orientation);
-        model.positionDesk(keyboard, mousePad, hand, type);
+  for (const type of nativeKeyboardTypes) {
+    const { width, depth } = nativeKeyboardLayout(type);
+    const manifest = new URL('../assets/orange-cat/keyboard-' + type + '.json', import.meta.url);
+    const { keyboardOffset } = JSON.parse(await readFile(manifest, 'utf8'));
+    for (const mouseSide of [-1, 1]) {
+      keyboard.position.set(-mouseSide * keyboardOffset, model.deskSurfaceY, 1.00);
+      mousePad.position.set(mouseSide * 1.42, model.deskSurfaceY, 1.02);
+      for (const angle of [0.07, 0.07 + Math.PI]) {
+        keyboard.rotation.y = angle;
         for (const side of [-1, 1]) {
           for (const edge of [-1, 1]) {
             keyboard.localToWorld(corner.set(side * width / 2, 0, edge * depth / 2));
@@ -32,27 +36,4 @@ test('the tabletop supports every keyboard layout and mouse orientation', () => 
       }
     }
   }
-});
-
-test('a far key brings the shoulder closer while the paw stays on the target', () => {
-  const stage = new Group();
-  const cat = model.makeCat(stage);
-  const shoulder = cat.shoulders[1];
-  const resting = new Vector3(0.71, 0.9, 0.51);
-  const target = new Vector3(2.18, 0.88, 1.46);
-  const paw = model.makeArm(cat.body, shoulder, resting, 1);
-  const pawMesh = cat.body.getObjectByName('front paw');
-  const neutral = cat.body.localToWorld(shoulder.clone());
-  const position = new Vector3();
-  paw.follow(target, 1);
-  for (let frame = 0; frame < 60; frame += 1) {
-    cat.leanToward(target, shoulder, 1 / 60);
-    paw.follow(target, 1);
-    assert.ok(pawMesh.getWorldPosition(position).distanceTo(target) < 1e-6);
-  }
-  const leaned = cat.body.localToWorld(shoulder.clone());
-  assert.ok(leaned.distanceTo(target) < neutral.distanceTo(target) - 0.18);
-  assert.ok(cat.head.rotation.z < -0.025);
-  cat.leanToward(null, shoulder, 1);
-  assert.ok(cat.body.localToWorld(shoulder.clone()).distanceTo(neutral) < 0.001);
 });
