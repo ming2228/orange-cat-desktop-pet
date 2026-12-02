@@ -2,6 +2,8 @@
 
 `orange-cat/` 包含内置橘猫、桌面、鼠标和七种键盘布局。各平台项目可按同一格式读取并打包。macOS 构建直接使用已导出的文件。
 
+`CatKeyboard.icns` 是 macOS 应用图标。打包时复制到 `Contents/Resources/`，由应用的 `Info.plist` 引用。
+
 `src/` 包含模型几何、键盘布局以及外部模型包的校验和动作逻辑。内置场景由 `scripts/export-native-assets.mjs` 导出，外部模型动作模块在打包时编译。
 
 从仓库根目录重新导出资产需要 Node.js 和项目依赖。

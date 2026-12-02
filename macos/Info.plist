@@ -12,6 +12,8 @@
     <string>OrangeCat</string>
     <key>CFBundleIdentifier</key>
     <string>local.orangecat.desktoppet.native</string>
+    <key>CFBundleIconFile</key>
+    <string>CatKeyboard.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
