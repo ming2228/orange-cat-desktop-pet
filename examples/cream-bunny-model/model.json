@@ -19,6 +19,7 @@
     }
   },
   "animations": {
-    "idle": "Idle"
+    "idle": "Idle",
+    "sleep": "Sleep"
   }
 }

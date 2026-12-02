@@ -16,6 +16,8 @@ struct Frame {
     float4x4 leftArm;
     float4 tailBend;
     float mouthOpening;
+    float sleepProgress;
+    uint closedEyes;
 };
 
 struct FragmentInput {
@@ -39,7 +41,7 @@ vertex FragmentInput petVertex(
     float2 uv(input.uv);
     uint style = input.material & 255;
     const bool speaking = frame.mouthOpening > 0.04;
-    if ((style == 8 && !speaking) || (style == 9 && speaking)) {
+    if ((style == 8 && !speaking) || (style == 9 && speaking) || (style == 10 && frame.closedEyes == 0)) {
         return { float4(2, 2, 2, 1), normal, float3(input.color), uv, input.material };
     }
     if (style == 8) {
@@ -198,6 +200,7 @@ struct ModelVarying {
     float2 materialUV;
     float2 emissiveUV;
     float2 occlusionUV;
+    uint mirrored [[flat]];
 };
 
 vertex ModelVarying externalModelVertex(
@@ -228,7 +231,8 @@ vertex ModelVarying externalModelVertex(
     float3 normal = sign * (cofactor * n.x + cross(z, x) * n.y + cross(x, y) * n.z);
     float4 world = model * float4(point, 1);
     return { frame.camera * world, normal, float4(input.color), world.xyz, float2(input.baseUV),
-             float2(input.normalUV), float2(input.materialUV), float2(input.emissiveUV), float2(input.occlusionUV) };
+             float2(input.normalUV), float2(input.materialUV), float2(input.emissiveUV), float2(input.occlusionUV),
+             uint(sign < 0.0) };
 }
 
 struct ModelSurface {
@@ -250,6 +254,10 @@ fragment float4 externalModelFragment(
     texture2d<float> dfg [[texture(2)]],
     array<sampler, 5> imageSamplers [[sampler(0)]]
 ) {
+    if (surface.flags & 4) {
+        front = front != (input.mirrored != 0);
+        if (!front && !(surface.flags & 8)) discard_fragment();
+    }
     float4 base = input.color;
     if (surface.textures & 1) base *= images[0].sample(imageSamplers[0], input.baseUV);
     if (base.a < surface.alphaTest) discard_fragment();

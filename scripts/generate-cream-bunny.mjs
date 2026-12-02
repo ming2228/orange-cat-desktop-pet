@@ -200,7 +200,16 @@ const idle = new THREE.AnimationClip('Idle', 3.2, [
   rotationTrack(rightEar, times, [[0.10, 0.06, 0.47], [0.01, 0.09, 0.56], [0.12, 0.06, 0.47], [0.14, 0.04, 0.43], [0.10, 0.06, 0.47]]),
   rotationTrack(tail, times, [[0, 0, 0], [0, -0.08, 0.13], [0, 0, 0], [0, 0.08, -0.08], [0, 0, 0]]),
 ]);
+const sleepTimes = [0, 1];
+const sleep = new THREE.AnimationClip('Sleep', 1, [
+  new THREE.VectorKeyframeTrack('Head.position', sleepTimes, [0, 1.94, -0.06, 0.05, 1.71, 0.04]),
+  rotationTrack(head, sleepTimes, [[0, 0, 0], [0.17, 0.06, -0.19]]),
+  rotationTrack(leftEar, sleepTimes, [[0.03, 0, -0.18], [0.13, 0, -0.38]]),
+  rotationTrack(rightEar, sleepTimes, [[0.10, 0.06, 0.47], [0.22, 0.06, 0.74]]),
+  ...['EyeL', 'EyeR'].map(name =>
+    new THREE.VectorKeyframeTrack(name + '.scale', sleepTimes, [1, 1, 1, 1, 0.10, 0.79])),
+]);
 root.updateMatrixWorld(true);
 
-const binary = await new GLTFExporter().parseAsync(root, { binary: true, animations: [idle] });
+const binary = await new GLTFExporter().parseAsync(root, { binary: true, animations: [idle, sleep] });
 await writeFile(new URL('../examples/cream-bunny-model/pet.glb', import.meta.url), Buffer.from(binary));

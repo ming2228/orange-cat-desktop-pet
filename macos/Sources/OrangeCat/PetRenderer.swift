@@ -6,6 +6,7 @@ import simd
 struct PetOverlayFrame {
     var presses: [(String, CGPoint)] = []
     var musicAnchors: [CGPoint] = []
+    var sleepIconAnchor: CGPoint?
 }
 
 final class PetRenderer {
@@ -39,6 +40,9 @@ final class PetRenderer {
     private var keyboard: MeshAsset
     private var keyboardType = "64"
     private let motion = PetMotion()
+    private var sleepTransition = SleepTransition()
+    private var wakeInput = WakeInput()
+    var isFullyAsleep: Bool { sleepTransition.finishedSleeping }
     private static let inFlightFrames = 2
     private let freeBuffers = DispatchSemaphore(value: PetRenderer.inFlightFrames)
     private var transformBuffers: [MTLBuffer] = []
@@ -63,7 +67,7 @@ final class PetRenderer {
         let keyboard = try MeshAsset("keyboard-64", at: assetDirectory, device: device)
         let required = [
             "desk", "body", "head", "tail", "right ear", "left ear", "eye0", "eye1", "paw0", "paw1",
-            "arm0", "arm1", "mouse pad", "mouse", "button1", "button2", "button4",
+            "arm0", "arm1", "sleeping-eyes", "mouse pad", "mouse", "button1", "button2", "button4",
         ]
         guard required.allSatisfy({ scene.slots[$0] != nil }), scene.manifest.shoulders?.count == 2,
               scene.manifest.mouseContact != nil, keyboard.slots["keyboard"] == 0,
@@ -177,7 +181,11 @@ final class PetRenderer {
         keyboardType = type
     }
 
-    func prepareExternalModel(_ package: ExternalModelPackage) throws -> ExternalPet {
+    func convertExternalModel(_ package: ExternalModelPackage) throws -> ExternalModelData {
+        try ExternalModelData.convert(package, resources: resources)
+    }
+
+    func prepareExternalModel(_ data: ExternalModelData) throws -> ExternalPet {
         guard let range = scene.manifest.characterRange, range.start >= 0, range.count > 0,
               range.start <= scene.baseOpaqueIndexCount - range.count
         else { throw PetError.resource("内置模型绘制范围") }
@@ -196,10 +204,8 @@ final class PetRenderer {
             attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
             modelPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
         }
-        let model = try ExternalPet(package: package, resources: resources, device: device, frameCount: Self.inFlightFrames)
-        guard model.update(right: nil, left: nil, dt: 0, buffer: 0) else {
-            throw ModelImportError("无法生成模型的初始姿势。")
-        }
+        let model = try ExternalPet(data: data, device: device, frameCount: Self.inFlightFrames)
+        model.update(right: nil, left: nil, dt: 0, buffer: 0)
         return model
     }
 
@@ -209,20 +215,26 @@ final class PetRenderer {
     }
 
     func update(input: InputFrame, dt: Float, mouseOnLeft: Bool, keyboardFacesScreen: Bool,
-                bubbles: Bool, music: Bool, microphoneActive: Bool, size: CGSize) -> PetOverlayFrame {
+                bubbles: Bool, music: Bool, microphoneActive: Bool, size: CGSize, sleeping: Bool = false,
+                musicPlaying: Bool = false) -> PetOverlayFrame {
         guard size.width > 0, size.height > 0 else { return PetOverlayFrame() }
+        // Input samples precede this frame, including the frame that finishes waking.
+        let visualInput = wakeInput.forRendering(input, awake: !sleeping && sleepTransition.progress == 0)
+        let progress = sleepTransition.advance(sleeping: sleeping, elapsed: dt)
         let camera = simd_float4x4.camera(aspect: Float(size.width / size.height))
         let (pose, body, keys, presses) = motion.update(
-            input: input, dt: dt, mouseOnLeft: mouseOnLeft, keyboardFacesScreen: keyboardFacesScreen,
-            bubbles: bubbles, scene: scene, keyboard: keyboard, camera: camera, workstationScale: externalPet?.workstationScale ?? 1
+            input: visualInput, dt: dt, mouseOnLeft: mouseOnLeft, keyboardFacesScreen: keyboardFacesScreen,
+            bubbles: bubbles, scene: scene, keyboard: keyboard, camera: camera,
+            workstationScale: externalPet?.workstationScale ?? 1, sleepProgress: progress
         )
         var frame = pose
-        if microphoneHeadphonesVisible {
+        if !sleeping && progress < 0.45 && microphoneHeadphonesVisible {
             frame.mouthOpening = mouth.update(microphoneActive: microphoneActive, dt: dt)
         }
-        draw(frame: frame, body: body, keys: keys, dt: dt)
+        draw(frame: frame, body: body, keys: keys, dt: dt, musicPlaying: musicPlaying)
         return PetOverlayFrame(presses: locations(presses, camera: camera, size: size),
-            musicAnchors: music ? headphoneAnchors(body, camera: camera, size: size) : [])
+            musicAnchors: music && !sleeping && progress < 0.45 ? headphoneAnchors(body, camera: camera, size: size) : [],
+            sleepIconAnchor: sleeping && isFullyAsleep ? sleepIconAnchor(body, camera: camera, size: size) : nil)
     }
 
     private func locations(_ presses: [PressBubble], camera: simd_float4x4, size: CGSize) -> [(String, CGPoint)] {
@@ -237,12 +249,19 @@ final class PetRenderer {
         return anchors.map { project(body[index].transform($0), camera: camera, size: size) }
     }
 
+    private func sleepIconAnchor(_ body: [simd_float4x4], camera: simd_float4x4, size: CGSize) -> CGPoint {
+        if externalPet != nil { return CGPoint(x: size.width * 0.72, y: size.height * 0.71) }
+        let ear = body[scene.slots["left ear"]!].transform(SIMD3(0.16, 0.57, 0.06))
+        let tip = project(ear, camera: camera, size: size)
+        return CGPoint(x: tip.x + size.width * 0.042, y: tip.y + size.height * 0.018)
+    }
+
     private func project(_ position: SIMD3<Float>, camera: simd_float4x4, size: CGSize) -> CGPoint {
         let point = camera.transform(position)
         return CGPoint(x: size.width * CGFloat(point.x + 1) / 2, y: size.height * CGFloat(point.y + 1) / 2)
     }
 
-    private func draw(frame: SceneFrame, body: [simd_float4x4], keys: [simd_float4x4], dt: Float) {
+    private func draw(frame: SceneFrame, body: [simd_float4x4], keys: [simd_float4x4], dt: Float, musicPlaying: Bool) {
         guard freeBuffers.wait(timeout: .now()) == .success else { return }
         let gate = freeBuffers
         guard let drawable = layer.nextDrawable(), let command = queue.makeCommandBuffer() else {
@@ -254,7 +273,7 @@ final class PetRenderer {
             windowTargets = makeTargets(width: color.width, height: color.height)
         }
         guard let targets = windowTargets, encode(frame: frame, body: body, keys: keys,
-             into: color, targets: targets, command: command, bufferIndex: nextBuffer, dt: dt)
+             into: color, targets: targets, command: command, bufferIndex: nextBuffer, dt: dt, musicPlaying: musicPlaying)
         else {
             gate.signal()
             return
@@ -283,7 +302,7 @@ final class PetRenderer {
 
     private func encode(frame: SceneFrame, body: [simd_float4x4], keys: [simd_float4x4],
                         into color: MTLTexture, targets: RenderTargets, command: MTLCommandBuffer,
-                        bufferIndex: Int, dt: Float) -> Bool {
+                        bufferIndex: Int, dt: Float, musicPlaying: Bool) -> Bool {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = targets.multisample ?? color
         pass.colorAttachments[0].loadAction = .clear
@@ -295,12 +314,10 @@ final class PetRenderer {
         pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1
         let model = externalPet
-        if let model, !model.update(right: motion.modelTargets.right, left: motion.modelTargets.left, dt: dt, buffer: bufferIndex) {
-            return false
-        }
+        model?.update(right: motion.modelTargets.right, left: motion.modelTargets.left,
+            dt: dt, buffer: bufferIndex, sleepProgress: frame.sleepProgress, musicPlaying: musicPlaying)
         let buffer = transformBuffers[bufferIndex]
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
-        encoder.setFrontFacing(.counterClockwise)
         var frame = frame
         encoder.setVertexBytes(&frame, length: MemoryLayout<SceneFrame>.stride, index: 1)
         encoder.setFragmentTexture(wood, index: 1)
@@ -314,6 +331,7 @@ final class PetRenderer {
         }
         for translucent in [false, true] {
             encoder.setRenderPipelineState(pipeline)
+            encoder.setFrontFacing(.counterClockwise)
             encoder.setCullMode(.back)
             encoder.setVertexBuffer(tailNormals, offset: 0, index: 3)
             encoder.setFragmentBytes(&skinEnabled, length: MemoryLayout<UInt32>.stride, index: 0)
@@ -347,17 +365,30 @@ final class PetRenderer {
             }
             if let model, let modelPipeline {
                 encoder.setRenderPipelineState(modelPipeline)
-                encoder.setVertexBuffer(model.poseBuffers[bufferIndex], offset: 0, index: 2)
-                for primitive in model.primitives where primitive.transparent == translucent {
+                let pose = model.poseBuffers[bufferIndex]
+                encoder.setVertexBuffer(pose, offset: 0, index: 2)
+                let matrices = UnsafePointer(pose.contents().assumingMemoryBound(to: simd_float4x4.self))
+                for primitive in model.drawOrder(translucent: translucent, camera: frame.camera, matrices: matrices) {
                     var offset = UInt32(primitive.matrixOffset)
                     var surface = primitive.surface
+                    let alternate = primitive.alternateMaps[model.selectedSkin]
+                    if alternate != nil { surface.textures |= 1 }
                     var morphLayout = primitive.morphLayout
-                    encoder.setCullMode(primitive.doubleSided ? .none : .back)
+                    if primitive.usesVertexFacing {
+                        // The shader resolves facing from the weighted vertex transform.
+                        encoder.setFrontFacing(.counterClockwise)
+                        encoder.setCullMode(.none)
+                    } else {
+                        let mirrored = simd_determinant(matrices[primitive.matrixOffset]) < 0
+                        encoder.setFrontFacing(mirrored ? .clockwise : .counterClockwise)
+                        encoder.setCullMode(primitive.doubleSided ? .none : .back)
+                    }
                     encoder.setVertexBuffer(primitive.vertices, offset: 0, index: 0)
                     encoder.setVertexBytes(&offset, length: MemoryLayout<UInt32>.stride, index: 3)
                     encoder.setVertexBuffer(primitive.deltas ?? primitive.vertices, offset: 0, index: 4)
                     encoder.setVertexBytes(&morphLayout, length: MemoryLayout<SIMD3<UInt32>>.stride, index: 5)
-                    for (slot, map) in primitive.textures.enumerated() {
+                    for (slot, original) in primitive.textures.enumerated() {
+                        let map = slot == 0 ? alternate ?? original : original
                         encoder.setFragmentTexture(map.image ?? wood, index: 4 + slot)
                         encoder.setFragmentSamplerState(map.sampler, index: slot)
                     }
@@ -372,17 +403,20 @@ final class PetRenderer {
     }
 
     func snapshot(input: InputFrame, mouseOnLeft: Bool = false, dt: Float = 1 / 30,
-                  music: Bool = false, mouthOpening: Float = 0) throws -> NSBitmapImageRep {
+                  music: Bool = false, mouthOpening: Float = 0, sleeping: Bool = false,
+                  sleepProgress: Float? = nil, sleepIconTime: TimeInterval? = nil) throws -> NSBitmapImageRep {
+        let progress = sleepProgress ?? (sleeping ? 1 : 0)
         let width = 440
         let height = 360
         let rowBytes = (width * 4 + 255) & ~255
         let camera = simd_float4x4.camera(aspect: Float(width) / Float(height))
         let (pose, body, keys, presses) = motion.update(
             input: input, dt: dt, mouseOnLeft: mouseOnLeft, keyboardFacesScreen: false,
-            bubbles: true, scene: scene, keyboard: keyboard, camera: camera, workstationScale: externalPet?.workstationScale ?? 1
+            bubbles: true, scene: scene, keyboard: keyboard, camera: camera,
+            workstationScale: externalPet?.workstationScale ?? 1, sleepProgress: progress
         )
         var frame = pose
-        frame.mouthOpening = microphoneHeadphonesVisible ? mouthOpening : 0
+        frame.mouthOpening = progress == 0 && microphoneHeadphonesVisible ? mouthOpening : 0
         let description = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: colorFormat, width: width, height: height, mipmapped: false
         )
@@ -392,7 +426,7 @@ final class PetRenderer {
               let pixels = device.makeBuffer(length: rowBytes * height, options: .storageModeShared),
               let command = queue.makeCommandBuffer(),
               encode(frame: frame, body: body, keys: keys, into: color, targets: targets,
-                     command: command, bufferIndex: 0, dt: dt),
+                     command: command, bufferIndex: 0, dt: dt, musicPlaying: music),
               let blit = command.makeBlitCommandEncoder()
         else { throw PetError.metal("离屏渲染") }
         blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
@@ -410,8 +444,9 @@ final class PetRenderer {
                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { throw PetError.metal("离屏图像") }
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        let anchors = music ? headphoneAnchors(body, camera: camera, size: bounds.size) : []
-        guard !presses.isEmpty || !anchors.isEmpty else { return NSBitmapImageRep(cgImage: image) }
+        let anchors = music && progress == 0 ? headphoneAnchors(body, camera: camera, size: bounds.size) : []
+        let showsSleepIcon = progress == 1 && sleepIconTime != nil
+        guard !presses.isEmpty || !anchors.isEmpty || showsSleepIcon else { return NSBitmapImageRep(cgImage: image) }
         let overlay = PressBubbles()
         overlay.layer.frame = bounds
         for (label, point) in locations(presses, camera: camera, size: bounds.size) {
@@ -427,6 +462,16 @@ final class PetRenderer {
             notes.layer.frame = bounds
             notes.emit(from: anchors, at: 0, scale: 2, animated: false)
             notes.layer.render(in: context)
+        }
+        if showsSleepIcon, let sleepIconTime {
+            let icon = SleepIcon()
+            let overlay = CALayer()
+            overlay.frame = bounds
+            overlay.addSublayer(icon.layer)
+            let anchor = sleepIconAnchor(body, camera: camera, size: bounds.size)
+            icon.update(from: anchor, at: 0, in: bounds)
+            icon.update(from: anchor, at: sleepIconTime, in: bounds)
+            overlay.render(in: context)
         }
         overlay.layer.render(in: context)
         guard let merged = context.makeImage() else { throw PetError.metal("叠加效果截图") }

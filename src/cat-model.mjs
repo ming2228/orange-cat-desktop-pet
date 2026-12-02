@@ -272,6 +272,17 @@ function makeEyes(head, front) {
   });
 }
 
+function makeSleepingEyes(head, front) {
+  const lids = new THREE.Group();
+  head.add(lids);
+  for (const side of [-1, 1]) {
+    const x = side * 0.376;
+    const curve = [[-0.183, 0.057], [-0.09, 0.003], [0, -0.014], [0.09, 0.003], [0.183, 0.057]];
+    curvedLine(lids, eyeRim, curve.map(([dx, y]) => [x + dx, y, front(x + dx, y) + 0.021]), 0.018);
+  }
+  return lids;
+}
+
 function makeFace(head, front) {
   const mask = new THREE.Shape();
   mask.moveTo(0, -0.203);
@@ -337,5 +348,6 @@ export function makeCat(parent) {
     (y) => 0.69 + 0.055 * Math.exp(-((y + 0.16) ** 2) / 0.24));
   makeFace(head, front);
   const eyes = makeEyes(head, front);
-  return { body, tail, head, eyes, shoulders };
+  const sleepingEyes = makeSleepingEyes(head, front);
+  return { body, tail, head, eyes, sleepingEyes, shoulders };
 }

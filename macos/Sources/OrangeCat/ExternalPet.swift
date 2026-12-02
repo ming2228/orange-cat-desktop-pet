@@ -1,6 +1,5 @@
 import AppKit
 import ImageIO
-import JavaScriptCore
 import MetalKit
 import simd
 
@@ -65,7 +64,18 @@ struct ExternalModelPackage {
 }
 
 final class ExternalPet {
-    struct Surface {
+    struct Appearance: Codable {
+        struct Skin: Codable { let id: String; let name: String }
+        struct Component: Codable { let id: String; let name: String; let defaultVisible: Bool }
+        let skins: [Skin]
+        let components: [Component]
+        let defaultSkin: String
+    }
+
+    struct Surface: Codable {
+        static let usesVertexFacing: UInt32 = 1 << 2
+        static let isDoubleSided: UInt32 = 1 << 3
+
         var emissive: SIMD3<Float>
         var roughness: Float
         var metalness: Float
@@ -88,159 +98,229 @@ final class ExternalPet {
         let deltas: MTLBuffer?
         let morphLayout: SIMD3<UInt32>
         let textures: [TextureMap]
+        let alternateMaps: [String: TextureMap]
+        let componentIDs: Set<String>
         let surface: Surface
         let transparent: Bool
         let doubleSided: Bool
+        let usesVertexFacing: Bool
+        let depthPoints: [DepthPoint]
+    }
+
+    struct DepthPoint {
+        let matrixIndex: Int
+        let weightedPosition: SIMD4<Float>
+        let weightedMorphDeltas: [SIMD3<Float>]
     }
 
     let workstationScale: Float
     let primitives: [Primitive]
     let poseBuffers: [MTLBuffer]
-    private let engine: JSContext
-    private let rig: JSValue
+    let appearance: Appearance
+    private(set) var selectedSkin: String
+    private(set) var visibleComponents: Set<String>
+    private let componentGroups: Set<Set<String>>
+    private var renderedComponents = Set<String>()
+    private let rig: ExternalModelRig
+    private let layouts: [PrimitiveLayout]
+    private let matrixCount: Int
 
-    init(package: ExternalModelPackage, resources: URL, device: MTLDevice, frameCount: Int) throws {
-        guard let context = JSContext() else { throw ModelImportError("无法初始化模型动作引擎。") }
-        let decode: @convention(block) (JSValue) -> Any = { [weak context] value in
-            guard let context, let string = Self.bytes(value, in: context, { pointer, size in
-                String(bytes: UnsafeRawBufferPointer(start: pointer, count: size), encoding: .utf8)
-            }) ?? nil else { return NSNull() }
-            return string
-        }
-        context.setObject(decode, forKeyedSubscript: "decodeModelUTF8" as NSString)
-        let script = try String(contentsOf: resources.appendingPathComponent("model-rig.js"), encoding: .utf8)
-        context.evaluateScript(script)
-        guard let load = context.objectForKeyedSubscript("loadNativeModel"), !load.isUndefined else {
-            throw ModelImportError(context.exception?.toString() ?? "无法加载模型动作引擎。")
-        }
-        var result: JSValue?
-        var error: ModelImportError?
-        let accept: @convention(block) (JSValue) -> Void = { result = $0 }
-        let reject: @convention(block) (String, [String]) -> Void = { message, arguments in
-            error = ModelImportError(message, arguments: arguments)
-        }
-        let bytes = UnsafeMutableRawPointer.allocate(byteCount: package.glb.count, alignment: 16)
-        package.glb.copyBytes(to: bytes.assumingMemoryBound(to: UInt8.self), count: package.glb.count)
-        guard let buffer = JSObjectMakeArrayBufferWithBytesNoCopy(context.jsGlobalContextRef, bytes, package.glb.count,
-            { allocation, _ in allocation?.deallocate() }, nil, nil)
-        else { throw ModelImportError("无法准备 pet.glb 数据。") }
-        let argument = JSValue(jsValueRef: buffer, in: context)!
-        load.call(withArguments: [package.manifest, argument, accept, reject])
-        guard let result else {
-            throw error ?? ModelImportError(context.exception?.toString() ?? "无法解析模型包。")
-        }
-        engine = context
-        rig = result
-        workstationScale = Float(result.forProperty("workstationScale").toDouble())
-        let matrixFloats = result.forProperty("matrixCount").toUInt32() * 16
-        let length = Int(result.forProperty("poseLength").toInt32()) * MemoryLayout<Float>.stride
-        guard length > 0 else { throw ModelImportError("模型没有可用的变换数据。") }
+    struct PrimitiveLayout {
+        let matrixOffset: Int
+        let morphOffset: Int
+    }
+
+    init(data: ExternalModelData, device: MTLDevice, frameCount: Int) throws {
+        let matrixFloats = data.matrixCount * 16
+        let length = data.poseLength * MemoryLayout<Float>.stride
+        rig = try ExternalModelRig(data.rig, poseLength: data.poseLength)
+        layouts = data.primitives.map { PrimitiveLayout(matrixOffset: $0.matrixOffset, morphOffset: $0.morphOffset) }
+        matrixCount = data.matrixCount
+        appearance = data.appearance
+        selectedSkin = appearance.defaultSkin
+        visibleComponents = Set(appearance.components.filter(\.defaultVisible).map(\.id))
+        componentGroups = Set(data.primitives.map(\.componentIDs).filter { !$0.isEmpty })
+        workstationScale = data.workstationScale
         poseBuffers = try (0..<frameCount).map { _ in
             guard let buffer = device.makeBuffer(length: length, options: .storageModeShared) else {
                 throw PetError.metal("模型骨骼缓冲")
             }
             return buffer
         }
-        let meshes = result.forProperty("primitives")!
+
         let loader = MTKTextureLoader(device: device)
         var images: [Int: MTLTexture] = [:]
         var imagePixels = 0
-        func texture(_ source: JSValue, sRGB: Bool) throws -> MTLTexture {
-            let key = Int(source.forProperty("index").toInt32()) * 2 + (sRGB ? 1 : 0)
+        func texture(_ index: Int, sRGB: Bool) throws -> MTLTexture {
+            let key = index * 2 + (sRGB ? 1 : 0)
             if let cached = images[key] { return cached }
-            guard let data = Self.bytes(source.forProperty("data"), in: context, { Data(bytes: $0, count: $1) }),
+            let invalidImage = ModelImportError("模型贴图无效、单边超过 4096 像素，或总像素数超出限制。")
+            guard let data = data.images[index],
                   let image = CGImageSourceCreateWithData(data as CFData, nil),
                   let dimensions = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
                   let width = dimensions[kCGImagePropertyPixelWidth] as? Int,
                   let height = dimensions[kCGImagePropertyPixelHeight] as? Int,
                   (1...4096).contains(width), (1...4096).contains(height),
                   imagePixels + width * height <= 32_000_000
-            else { throw ModelImportError("模型贴图无效、单边超过 4096 像素，或总像素数超出限制。") }
+            else { throw invalidImage }
             imagePixels += width * height
-            let texture = try loader.newTexture(data: data, options: [
-                .SRGB: sRGB, .generateMipmaps: true, .origin: MTKTextureLoader.Origin.topLeft.rawValue,
-            ])
+            let texture: MTLTexture
+            do {
+                texture = try loader.newTexture(data: data, options: [
+                    .SRGB: sRGB, .generateMipmaps: true, .origin: MTKTextureLoader.Origin.topLeft.rawValue,
+                ])
+            } catch { throw invalidImage }
             images[key] = texture
             return texture
         }
-        var samplers: [Int: MTLSamplerState] = [:]
-        func sampler(_ map: JSValue) throws -> MTLSamplerState {
-            let addressModes: [Int: MTLSamplerAddressMode] = [1001: .clampToEdge, 1002: .mirrorRepeat]
-            let s = map.isNull ? 1000 : Int(map.forProperty("wrapS").toInt32())
-            let t = map.isNull ? 1000 : Int(map.forProperty("wrapT").toInt32())
-            let key = s * 10 + t
-            if let cached = samplers[key] { return cached }
+        var samplers: [ExternalModelData.Map.Sampling: MTLSamplerState] = [:]
+        func textureMap(_ map: ExternalModelData.Map, sRGB: Bool) throws -> TextureMap {
+            let image = try map.image.map { try texture($0, sRGB: sRGB) }
+            let sampling = map.sampling
+            if let sampler = samplers[sampling] { return TextureMap(image: image, sampler: sampler) }
+            let addressModes: [ExternalModelData.Map.Sampling.Wrap: MTLSamplerAddressMode] = [
+                .repeating: .repeat, .clamp: .clampToEdge, .mirror: .mirrorRepeat,
+            ]
+            let filters: [ExternalModelData.Map.Sampling.Minification: (MTLSamplerMinMagFilter, MTLSamplerMipFilter)] = [
+                .nearest: (.nearest, .notMipmapped), .linear: (.linear, .notMipmapped),
+                .nearestMipmapNearest: (.nearest, .nearest), .linearMipmapNearest: (.linear, .nearest),
+                .nearestMipmapLinear: (.nearest, .linear), .linearMipmapLinear: (.linear, .linear),
+            ]
             let descriptor = MTLSamplerDescriptor()
-            descriptor.minFilter = .linear
-            descriptor.magFilter = .linear
-            descriptor.mipFilter = .linear
-            descriptor.sAddressMode = addressModes[s] ?? .repeat
-            descriptor.tAddressMode = addressModes[t] ?? .repeat
+            (descriptor.minFilter, descriptor.mipFilter) = filters[sampling.minification]!
+            descriptor.magFilter = sampling.magnification == .nearest ? .nearest : .linear
+            descriptor.sAddressMode = addressModes[sampling.wrapS]!
+            descriptor.tAddressMode = addressModes[sampling.wrapT]!
             guard let sampler = device.makeSamplerState(descriptor: descriptor) else {
                 throw PetError.metal("外部模型贴图采样")
             }
-            samplers[key] = sampler
-            return sampler
+            samplers[sampling] = sampler
+            return TextureMap(image: image, sampler: sampler)
         }
-        primitives = try (0..<Int(meshes.forProperty("length").toInt32())).map { index in
-            let entry = meshes.atIndex(index)!
-            func value(_ key: String) -> JSValue { entry.forProperty(key) }
-            func geometry(_ key: String) throws -> MTLBuffer {
-                guard let buffer = Self.bytes(value(key), in: context, { pointer, size in
-                    device.makeBuffer(bytes: pointer, length: size)
-                }) ?? nil else { throw PetError.metal("外部模型网格") }
-                entry.deleteProperty(key)
-                return buffer
+        func geometry(_ data: Data) throws -> MTLBuffer {
+            guard let buffer = data.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count) })
+            else { throw PetError.metal("外部模型网格") }
+            return buffer
+        }
+        primitives = try data.primitives.map { primitive in
+            let maps = try primitive.maps.enumerated().map { try textureMap($0.element, sRGB: $0.offset == 0 || $0.offset == 3) }
+            var surface = primitive.surface
+            for (index, map) in maps.enumerated() where map.image != nil { surface.textures |= 1 << index }
+            let usesVertexFacing = primitive.jointCount > 1
+            if usesVertexFacing { surface.flags |= Surface.usesVertexFacing }
+            if primitive.doubleSided { surface.flags |= Surface.isDoubleSided }
+            return Primitive(vertices: try geometry(primitive.vertices), indices: try geometry(primitive.indices),
+                matrixOffset: primitive.matrixOffset, deltas: try primitive.deltas.map(geometry),
+                morphLayout: SIMD3(UInt32(primitive.morphCount), UInt32(primitive.vertexCount),
+                    UInt32(matrixFloats + primitive.morphOffset)), textures: maps,
+                alternateMaps: try primitive.alternateMaps.mapValues { try textureMap($0, sRGB: true) },
+                componentIDs: primitive.componentIDs, surface: surface, transparent: primitive.transparent,
+                doubleSided: primitive.doubleSided, usesVertexFacing: usesVertexFacing,
+                depthPoints: try Self.depthPoints(for: primitive))
+        }
+        renderedComponents = visibleGeometryComponents(for: visibleComponents)
+    }
+
+    private static func depthPoints(for primitive: ExternalModelData.Primitive) throws -> [DepthPoint] {
+        guard primitive.transparent else { return [] }
+        var sums = Array(repeating: SIMD4<Float>.zero, count: primitive.jointCount)
+        let morphCount = primitive.morphCount
+        let floatSize = MemoryLayout<Float>.stride
+        var morphSums = Array(repeating: SIMD3<Float>.zero, count: primitive.jointCount * morphCount)
+        var vertexMorphs = Array(repeating: SIMD3<Float>.zero, count: morphCount)
+        try primitive.vertices.withUnsafeBytes { bytes in
+            try (primitive.deltas ?? Data()).withUnsafeBytes { deltas in
+                for vertex in 0..<primitive.vertexCount {
+                    let start = vertex * 28 * floatSize
+                    func scalar(_ field: Int) -> Float {
+                        bytes.loadUnaligned(fromByteOffset: start + field * floatSize, as: Float.self)
+                    }
+                    let position = SIMD4(scalar(0), scalar(1), scalar(2), 1)
+                    for target in 0..<morphCount {
+                        let base = (target * primitive.vertexCount + vertex) * 6 * floatSize
+                        vertexMorphs[target] = SIMD3(
+                            deltas.loadUnaligned(fromByteOffset: base, as: Float.self),
+                            deltas.loadUnaligned(fromByteOffset: base + floatSize, as: Float.self),
+                            deltas.loadUnaligned(fromByteOffset: base + 2 * floatSize, as: Float.self))
+                    }
+                    for influence in 0..<4 {
+                        let weight = scalar(14 + influence)
+                        guard weight.isFinite else { throw ExternalModelData.invalid }
+                        if weight == 0 { continue }
+                        let joint = scalar(10 + influence)
+                        guard joint >= 0, joint < Float(sums.count), joint == joint.rounded(.towardZero)
+                        else { throw ExternalModelData.invalid }
+                        let index = Int(joint)
+                        sums[index] += position * weight
+                        for target in 0..<morphCount {
+                            morphSums[index * morphCount + target] += vertexMorphs[target] * weight
+                        }
+                    }
+                }
             }
-            var textureMask: UInt32 = 0
-            let maps = value("maps")
-            let textures = try (0..<5).map { slot -> TextureMap in
-                let map = maps.atIndex(slot)!
-                let image = map.isNull ? nil : try texture(map.forProperty("image"), sRGB: slot == 0 || slot == 3)
-                if image != nil { textureMask |= 1 << slot }
-                return TextureMap(image: image, sampler: try sampler(map))
-            }
-            entry.deleteProperty("maps")
-            let emissive = value("emissive")
-            let normalScale = value("normalScale")
-            return Primitive(vertices: try geometry("vertices"), indices: try geometry("indices"),
-                matrixOffset: Int(value("matrixOffset").toInt32()),
-                deltas: value("deltas").isNull ? nil : try geometry("deltas"),
-                morphLayout: SIMD3(value("morphCount").toUInt32(), value("vertexCount").toUInt32(),
-                    matrixFloats + value("morphOffset").toUInt32()),
-                textures: textures,
-                surface: Surface(
-                    emissive: SIMD3(Float(emissive.atIndex(0).toDouble()), Float(emissive.atIndex(1).toDouble()),
-                        Float(emissive.atIndex(2).toDouble())),
-                    roughness: Float(value("roughness").toDouble()), metalness: Float(value("metalness").toDouble()),
-                    alphaTest: Float(value("alphaTest").toDouble()), textures: textureMask,
-                    flags: (value("unlit").toBool() ? 1 : 0) | (value("transparent").toBool() ? 2 : 0),
-                    normalScale: SIMD2(Float(normalScale.atIndex(0).toDouble()), Float(normalScale.atIndex(1).toDouble())),
-                    occlusion: Float(value("occlusion").toDouble())),
-                transparent: value("transparent").toBool(), doubleSided: value("doubleSided").toBool())
+        }
+        return sums.enumerated().compactMap { offset, sum in
+            guard sum.w != 0 else { return nil }
+            let count = Float(primitive.vertexCount)
+            let start = offset * morphCount
+            return DepthPoint(matrixIndex: primitive.matrixOffset + offset,
+                weightedPosition: sum / count,
+                weightedMorphDeltas: morphSums[start..<start + morphCount].map { $0 / count })
         }
     }
 
-    func update(right: SIMD3<Float>?, left: SIMD3<Float>?, dt: Float, buffer index: Int) -> Bool {
-        func vector(_ point: SIMD3<Float>?) -> Any {
-            guard let point else { return NSNull() }
-            return [point.x, point.y, point.z]
+    func drawOrder(translucent: Bool, camera: simd_float4x4,
+                   matrices: UnsafePointer<simd_float4x4>) -> [Primitive] {
+        let visible = primitives.filter {
+            $0.transparent == translucent && $0.componentIDs.isSubset(of: visibleComponents)
         }
-        guard let pose = rig.invokeMethod("update", withArguments: [vector(right), vector(left), dt]) else { return false }
-        return Self.bytes(pose, in: engine) { data, size in
-            guard size == poseBuffers[index].length else { return false }
-            poseBuffers[index].contents().copyMemory(from: data, byteCount: size)
-            return true
-        } ?? false
+        guard translucent else { return visible }
+        return visible.map { primitive in
+            // The weights occupy the float tail of the same pose buffer read by Metal.
+            let weights = UnsafeRawPointer(matrices).advanced(by: Int(primitive.morphLayout.z) * MemoryLayout<Float>.stride)
+            let center = primitive.depthPoints.reduce(SIMD4<Float>.zero) { center, point in
+                var position = point.weightedPosition
+                for (target, delta) in point.weightedMorphDeltas.enumerated() {
+                    let weight = weights.load(fromByteOffset: target * MemoryLayout<Float>.stride, as: Float.self)
+                    position += SIMD4(delta * weight, 0)
+                }
+                return center + matrices[point.matrixIndex] * position
+            }
+            let depth = (camera * center).z
+            return (primitive, depth.isFinite ? depth : 0)
+        }.sorted { $0.1 > $1.1 }.map(\.0)
     }
 
-    private static func bytes<T>(_ value: JSValue, in context: JSContext,
-                                 _ use: (UnsafeMutableRawPointer, Int) -> T) -> T? {
-        let runtime = context.jsGlobalContextRef!
-        let object = JSValueToObject(runtime, value.jsValueRef, nil)
-        let length = JSObjectGetTypedArrayByteLength(runtime, object, nil)
-        let offset = JSObjectGetTypedArrayByteOffset(runtime, object, nil)
-        guard length > 0, let pointer = JSObjectGetTypedArrayBytesPtr(runtime, object, nil) else { return nil }
-        return use(pointer.advanced(by: offset), length)
+    private func visibleGeometryComponents(for selection: Set<String>) -> Set<String> {
+        componentGroups.reduce(into: Set<String>()) { visible, group in
+            if group.isSubset(of: selection) { visible.formUnion(group) }
+        }
+    }
+
+    var observesMusic: Bool { rig.observesMusic(visibleComponents: renderedComponents) }
+    var hasPendingComponentAnimation: Bool { rig.hasPendingComponentAnimation }
+
+    func selectAppearance(skin: String?, components: [String]?, animateComponentChanges: Bool = false) {
+        if let skin, skin == "original" || appearance.skins.contains(where: { $0.id == skin }) {
+            selectedSkin = skin
+        } else {
+            selectedSkin = appearance.defaultSkin
+        }
+        let allowed = Set(appearance.components.map(\.id))
+        let visible = components.map { Set($0).intersection(allowed) }
+            ?? Set(appearance.components.filter(\.defaultVisible).map(\.id))
+        if visible != visibleComponents {
+            let rendered = visibleGeometryComponents(for: visible)
+            rig.updateComponentVisibility(from: renderedComponents, to: rendered, animate: animateComponentChanges)
+            renderedComponents = rendered
+        }
+        visibleComponents = visible
+    }
+
+    func update(right: SIMD3<Float>?, left: SIMD3<Float>?, dt: Float, buffer index: Int, sleepProgress: Float = 0,
+                musicPlaying: Bool = false) {
+        rig.update(right: right, left: left, dt: dt, sleep: sleepProgress, musicPlaying: musicPlaying,
+            visibleComponents: renderedComponents, primitives: layouts,
+            matrixCount: matrixCount, into: poseBuffers[index].contents())
     }
 }

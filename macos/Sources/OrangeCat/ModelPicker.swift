@@ -2,8 +2,8 @@ import AppKit
 
 final class ModelPicker: NSWindowController, NSWindowDelegate {
     private enum Selection: Equatable { case builtIn, installed(UUID), draft }
-    private enum Demo: Int { case idle, keyboard, mouse }
-    private enum Status { case dropHint, preview, applied(String?), error(Error) }
+    private enum Demo: Int { case idle, keyboard, mouse, sleep }
+    private enum Status { case dropHint, preview, applied(String?), removed(String), damaged(Error), error(Error) }
 
     private var localization: AppLocalization
     private let library: ModelLibrary
@@ -12,31 +12,37 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
     private let mouseOnLeft: Bool
     private let keyboardFacesScreen: Bool
     private let models = NSPopUpButton()
-    private let modes = NSSegmentedControl(labels: ["", "", ""], trackingMode: .selectOne, target: nil, action: nil)
+    private let modes = NSSegmentedControl(labels: ["", "", "", ""], trackingMode: .selectOne, target: nil, action: nil)
     private let openButton = NSButton()
     private let applyButton = NSButton()
     private let cancelButton = NSButton()
+    private let removeButton = NSButton()
     private let status = NSTextField(wrappingLabelWithString: "")
     private var message = Status.dropHint
     private weak var folderPanel: NSOpenPanel?
     private var activeID: UUID?
     private var selection = Selection.builtIn
     private var options: [Selection] = []
-    private var draft: ExternalModelPackage?
-    private var currentPackage: ExternalModelPackage?
+    private var damagedModels: Set<UUID> = []
+    private var draft: (package: ExternalModelPackage, prepared: ExternalModelData)?
+    private var canPreviewSelection: Bool { selection == .builtIn || renderer.externalPet != nil }
     private var timer: Timer?
     private var demo = Demo.idle
     private var demoStarted = ProcessInfo.processInfo.systemUptime
     private var previousTick: TimeInterval?
     private var previousKey: String?
     private var previousMouse = CGPoint.zero
+    private let restoreAppearance: (UUID, ExternalPet) -> Void
 
-    var onApply: ((UUID?, ExternalModelPackage?) throws -> UUID?)?
+    var onApply: ((UUID?, ExternalModelPackage?, ExternalModelData?) throws -> UUID?)?
+    var onRemove: ((UUID) throws -> UUID?)?
     var onClose: (() -> Void)?
 
     init(library: ModelLibrary, resources: URL, activeID: UUID?, keyboard: String, mouseOnLeft: Bool,
-         keyboardFacesScreen: Bool, skin: String, components: Set<String>, localization: AppLocalization) throws {
+         keyboardFacesScreen: Bool, skin: String, components: Set<String>, localization: AppLocalization,
+         restoreAppearance: @escaping (UUID, ExternalPet) -> Void = { _, _ in }) throws {
         self.localization = localization
+        self.restoreAppearance = restoreAppearance
         self.library = library
         self.activeID = activeID
         self.mouseOnLeft = mouseOnLeft
@@ -66,7 +72,8 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         models.setAccessibilityLabel(text("桌宠模型"))
         openButton.title = text("导入模型包…")
         cancelButton.title = text("取消导入")
-        for (index, label) in ["休息", "按键", "鼠标"].enumerated() {
+        removeButton.title = text("移除模型…")
+        for (index, label) in ["休息", "按键", "鼠标", "睡觉"].enumerated() {
             modes.setLabel(text(label), forSegment: index)
         }
         preview.applyLocalization(text)
@@ -111,12 +118,14 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         applyButton.isEnabled = false
         cancelButton.target = self
         cancelButton.action = #selector(cancel)
+        removeButton.target = self
+        removeButton.action = #selector(confirmRemoval)
         let row = NSStackView(views: [models, openButton])
         row.spacing = 10
         row.alignment = .centerY
         models.setContentHuggingPriority(.defaultLow, for: .horizontal)
         openButton.setContentHuggingPriority(.required, for: .horizontal)
-        let actions = NSStackView(views: [cancelButton, applyButton])
+        let actions = NSStackView(views: [removeButton, cancelButton, applyButton])
         actions.spacing = 10
         let stack = NSStackView(views: [row, preview, modes, status, actions])
         stack.orientation = .vertical
@@ -144,7 +153,7 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         models.removeAllItems()
         models.addItem(withTitle: activeID == nil ? text("%@（使用中）", builtIn) : builtIn)
         options = [.builtIn]
-        func add(_ title: String, selection: Selection) {
+        func add(_ title: String, selection: Selection, damaged: Bool = false) {
             var unique = title
             var suffix = 2
             while models.item(withTitle: unique) != nil {
@@ -152,43 +161,73 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
                 suffix += 1
             }
             models.addItem(withTitle: unique)
+            if damaged {
+                models.item(withTitle: unique)?.attributedTitle = NSAttributedString(string: unique, attributes: [
+                    .foregroundColor: NSColor.disabledControlTextColor,
+                ])
+            }
             options.append(selection)
         }
         for item in library.items() {
-            add(activeID == item.id ? text("%@（使用中）", item.name) : item.name, selection: .installed(item.id))
+            let name = displayName(for: item)
+            let title = activeID == item.id ? text("%@（使用中）", name) : name
+            let damaged = item.name == nil || damagedModels.contains(item.id)
+            add(damaged ? text("%@（已损坏）", title) : title, selection: .installed(item.id), damaged: damaged)
         }
         if let draft {
-            add(text("%@（待导入）", draft.name), selection: .draft)
+            add(text("%@（待导入）", draft.package.name), selection: .draft)
         }
         models.selectItem(at: options.firstIndex(of: selection) ?? 0)
     }
 
+    private func displayName(for item: ModelLibrary.Item) -> String {
+        item.name ?? localization("未知模型（%@）", String(item.id.uuidString.prefix(8)))
+    }
+
     private func select(_ next: Selection) {
         do {
-            let package: ExternalModelPackage?
+            let model: ExternalPet?
             switch next {
-            case .builtIn: package = nil
-            case .installed(let id): package = try library.package(id)
-            case .draft: package = draft
+            case .builtIn: model = nil
+            case .installed(let id):
+                model = try library.loadModel(id, convert: renderer.convertExternalModel, prepare: renderer.prepareExternalModel)
+            case .draft:
+                model = try draft.map { try renderer.prepareExternalModel($0.prepared) }
             }
-            let model = try package.map { try renderer.prepareExternalModel($0) }
+            if case .installed(let id) = next, let model {
+                damagedModels.remove(id)
+                restoreAppearance(id, model)
+            }
             renderer.useExternalModel(model)
             selection = next
-            currentPackage = package
             rebuildList()
             updateActions()
             showStatus(.dropHint)
         } catch {
-            models.selectItem(at: options.firstIndex(of: selection) ?? 0)
-            showStatus(.error(error))
+            guard case .installed(let id) = next, library.items().contains(where: { $0.id == id }) else {
+                models.selectItem(at: options.firstIndex(of: selection) ?? 0)
+                showStatus(.error(error))
+                return
+            }
+            damagedModels.insert(id)
+            selection = next
+            renderer.useExternalModel(nil)
+            preview.clearBubbles()
+            preview.clearSleepIcon()
+            rebuildList()
+            updateActions()
+            showStatus(.damaged(error))
         }
     }
 
     private func updateActions() {
         let active = activeID.map(Selection.installed) ?? .builtIn
         applyButton.title = localization(selection == .draft ? "导入并使用" : "使用此模型")
-        applyButton.isEnabled = selection != active
+        applyButton.isEnabled = canPreviewSelection && selection != active
+        modes.isEnabled = canPreviewSelection
+        preview.alphaValue = canPreviewSelection ? 1 : 0
         cancelButton.isHidden = draft == nil
+        if case .installed = selection { removeButton.isHidden = false } else { removeButton.isHidden = true }
     }
 
     private func showStatus(_ message: Status) {
@@ -203,9 +242,14 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         case .dropHint:
             status.stringValue = text("可将包含 model.json 和 pet.glb 的文件夹拖到此处。")
         case .preview:
-            status.stringValue = text("试一下休息、按键和鼠标动作，确认后点「导入并使用」。")
+            status.stringValue = text("试一下休息、按键、鼠标和睡姿，确认后点「导入并使用」。")
         case .applied(let name):
             status.stringValue = text("已使用「%@」。", name ?? text("内置橘猫"))
+        case .removed(let name):
+            status.stringValue = text("已移除「%@」。", name)
+        case .damaged(let error):
+            status.stringValue = text("模型可能已损坏，无法加载。可移除该模型。%@", text.errorMessage(error))
+            status.textColor = .systemRed
         case .error(let error):
             status.stringValue = text.errorMessage(error)
             status.textColor = .systemRed
@@ -233,9 +277,9 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
     func importFolder(_ folder: URL) -> Bool {
         do {
             let package = try ExternalModelPackage(folder: folder)
-            let model = try renderer.prepareExternalModel(package)
-            draft = package
-            currentPackage = package
+            let data = try renderer.convertExternalModel(package)
+            let model = try renderer.prepareExternalModel(data)
+            draft = (package, data)
             selection = .draft
             renderer.useExternalModel(model)
             rebuildList()
@@ -263,25 +307,60 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         let existing: UUID?
         if case .installed(let id) = selection { existing = id } else { existing = nil }
         do {
-            let id = try onApply(existing, currentPackage)
+            let pending = selection == .draft ? draft : nil
+            let name = pending?.package.name ?? existing.flatMap { id in
+                library.items().first(where: { $0.id == id })?.name
+            }
+            let id = try onApply(existing, pending?.package, pending?.prepared)
             if selection == .draft { draft = nil }
             activeID = id
             selection = id.map(Selection.installed) ?? .builtIn
             rebuildList()
             updateActions()
-            showStatus(.applied(currentPackage?.name))
+            showStatus(.applied(name))
         } catch { showStatus(.error(error)) }
+    }
+
+    @objc private func confirmRemoval() {
+        guard case .installed(let id) = selection, let window,
+              let item = library.items().first(where: { $0.id == id }) else { return }
+        let name = displayName(for: item)
+        let alert = NSAlert()
+        alert.messageText = localization("移除「%@」？", name)
+        alert.informativeText = localization("将从模型库移除已导入的副本。")
+        alert.addButton(withTitle: localization("取消"))
+        alert.addButton(withTitle: localization("移除"))
+        alert.beginSheetModal(for: window) { [weak self] response in
+            if response == .alertSecondButtonReturn { self?.removeModel(id, name: name) }
+        }
+    }
+
+    func removeModel(_ id: UUID, name: String) {
+        guard let onRemove else { return }
+        do {
+            activeID = try onRemove(id)
+            damagedModels.remove(id)
+            select(activeID.map(Selection.installed) ?? .builtIn)
+            if selection == .installed(id) { select(.builtIn) }
+            showStatus(.removed(name))
+        } catch { showStatus(.error(error)) }
+    }
+
+    func refreshAppearance(for id: UUID) {
+        guard selection == .installed(id), let model = renderer.externalPet else { return }
+        restoreAppearance(id, model)
     }
 
     @objc private func changeDemo() {
         demo = Demo(rawValue: modes.selectedSegment) ?? .idle
+        if demo == .sleep { preview.clearBubbles() }
         demoStarted = ProcessInfo.processInfo.systemUptime
         previousKey = nil
         previousMouse = .zero
     }
 
     private func render() {
-        guard window?.isVisible == true, window?.isMiniaturized == false else { return }
+        guard canPreviewSelection, window?.isVisible == true, window?.isMiniaturized == false else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - demoStarted
         let dt = Float(min(0.05, now - (previousTick ?? now)))
@@ -304,7 +383,8 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         }
         let overlay = renderer.update(input: input, dt: dt, mouseOnLeft: mouseOnLeft,
             keyboardFacesScreen: keyboardFacesScreen, bubbles: true, music: false,
-            microphoneActive: false, size: preview.bounds.size)
+            microphoneActive: false, size: preview.bounds.size, sleeping: demo == .sleep)
+        preview.updateSleepIcon(from: overlay.sleepIconAnchor, at: now)
         for (label, position) in overlay.presses { preview.addBubble(label, at: position) }
     }
 }

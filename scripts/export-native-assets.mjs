@@ -184,6 +184,7 @@ for (const ear of cat.head.children.filter(node => node.name.endsWith(' ear'))) 
   scene.add(ear, ear.name, 'head');
 }
 for (const [index, eye] of cat.eyes.entries()) scene.add(eye, 'eye' + index, 'head');
+scene.add(cat.sleepingEyes, 'sleeping-eyes', 'head', { deforms: 10 });
 scene.add(makeSpeakingMouth(cat.head), 'speaking-mouth', 'head', { deforms: 8 });
 
 for (const [index, shoulder] of cat.shoulders.entries()) {

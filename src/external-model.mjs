@@ -49,6 +49,27 @@ export function parseModelManifest(text) {
   if (idle !== undefined && (typeof idle !== 'string' || !identifier.test(idle))) {
     throw new Error('animations.idle 必须是有效的动画片段名称。');
   }
+  const sleep = manifest.animations?.sleep;
+  if (sleep !== undefined && (typeof sleep !== 'string' || !identifier.test(sleep))) {
+    throw new Error('animations.sleep 必须是有效的动画片段名称。');
+  }
+  const triggers = manifest.animations?.triggers;
+  if (triggers !== undefined) {
+    const invalid = () => new Error('动画触发器配置无效，请检查触发条件、组件和播放方式。');
+    if (!Array.isArray(triggers) || triggers.length > 64) throw invalid();
+    const components = manifest.appearance?.components;
+    const seen = new Set();
+    for (const entry of triggers) {
+      if (!entry || !Array.isArray(components) || typeof entry.component !== 'string' ||
+          !components.some(component => component?.id === entry.component) ||
+          typeof entry.clip !== 'string' || !identifier.test(entry.clip) ||
+          !((entry.trigger === 'componentShown' && entry.playback === 'once') ||
+            (entry.trigger === 'musicPlaying' && entry.playback === 'loop'))) throw invalid();
+      const key = entry.trigger + ':' + entry.component;
+      if (seen.has(key)) throw invalid();
+      seen.add(key);
+    }
+  }
   return { ...manifest, name: manifest.name.trim() };
 }
 
@@ -228,7 +249,7 @@ function makeArmSolver(nodes, side, followForearm) {
   };
 }
 
-function idleMixer(scene, clips, idleName, seat, arms) {
+function idleAction(mixer, clips, idleName, seat, arms) {
   if (!idleName) return null;
   const clip = clips.find(({ name }) => name === idleName);
   if (!clip || !clip.tracks.length) throw modelValidationError('找不到待机动画 %@。', idleName);
@@ -239,9 +260,27 @@ function idleMixer(scene, clips, idleName, seat, arms) {
   if (clip.tracks.some((track) => fixed.has(THREE.PropertyBinding.parseTrackName(track.name).nodeName))) {
     throw new Error('待机动画需避开座位标记、前肢控制节点及其共同祖先。');
   }
-  const mixer = new THREE.AnimationMixer(scene);
-  mixer.clipAction(clip).play();
-  return mixer;
+  return mixer.clipAction(clip).play();
+}
+
+function sleepAnimation(mixer, clips, name, seat, idle) {
+  if (!name) return null;
+  const matches = clips.filter(clip => clip.name === name);
+  if (matches.length !== 1 || !matches[0].tracks.length) {
+    throw modelValidationError('找不到唯一的睡姿动画 %@。', name);
+  }
+  const clip = matches[0];
+  const fixed = new Set();
+  for (let node = seat; node; node = node.parent) {
+    fixed.add(node.name);
+    fixed.add(node.uuid);
+  }
+  if (clip.tracks.some(track => fixed.has(THREE.PropertyBinding.parseTrackName(track.name).nodeName))) {
+    throw new Error('睡姿动画需避开座位标记及其祖先节点。');
+  }
+  const action = mixer.clipAction(idle?.getClip() === clip ? clip.clone() : clip).setLoop(THREE.LoopOnce, 1);
+  action.clampWhenFinished = true;
+  return { action, duration: clip.duration };
 }
 
 function disposeScenes(scenes) {
@@ -283,7 +322,9 @@ export function createExternalRig(scene, clips, manifest, scenes = [scene]) {
     }
   }
   verifySkin(scene, arms);
-  const mixer = idleMixer(scene, clips, manifest.animations?.idle, seat, arms);
+  const mixer = new THREE.AnimationMixer(scene);
+  const idle = idleAction(mixer, clips, manifest.animations?.idle, seat, arms);
+  const sleep = sleepAnimation(mixer, clips, manifest.animations?.sleep, seat, idle);
   const root = new THREE.Group();
   root.name = 'external pet';
   root.rotation.y = yaw.get(manifest.forward);
@@ -307,20 +348,43 @@ export function createExternalRig(scene, clips, manifest, scenes = [scene]) {
     return makeArmSolver(arm, side, manifest.arms[side].followForearm);
   });
   let disposed = false;
+  let previousProgress = 0;
   return {
     root,
     workstationScale: manifest.workstationScale ?? 1,
-    update({ left, right, dt }) {
-      mixer?.update(dt);
-      moveLeft(left, dt);
-      moveRight(right, dt);
+    update({ left, right, dt, sleepProgress = 0 }) {
+      if (sleepProgress === 1 && previousProgress === 1) return;
+
+      if (sleep && sleepProgress > 0) {
+        if (previousProgress === 0) {
+          moveLeft(null, 1);
+          moveRight(null, 1);
+          sleep.action.reset().play();
+          sleep.action.paused = true;
+        }
+        const blend = THREE.MathUtils.smoothstep(sleepProgress, 0, 0.25);
+        idle?.setEffectiveWeight(1 - blend);
+        sleep.action.setEffectiveWeight(blend);
+        sleep.action.time = sleep.duration * sleepProgress;
+        mixer.update(dt);
+      } else {
+        if (sleep && previousProgress > 0) {
+          sleep.action.stop();
+          idle?.setEffectiveWeight(1);
+        }
+        mixer.update(dt);
+        const step = sleepProgress === 1 ? 1 : dt;
+        moveLeft(sleepProgress > 0 ? null : left, step);
+        moveRight(sleepProgress > 0 ? null : right, step);
+      }
+      previousProgress = sleepProgress;
     },
     dispose() {
       if (disposed) return;
       disposed = true;
       root.removeFromParent();
-      mixer?.stopAllAction();
-      mixer?.uncacheRoot(scene);
+      mixer.stopAllAction();
+      mixer.uncacheRoot(scene);
       disposeScenes(scenes);
     },
   };

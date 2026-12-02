@@ -1,4 +1,5 @@
 import AppKit
+import simd
 
 @main
 enum OrangeCat {
@@ -11,7 +12,9 @@ enum OrangeCat {
                 try smokeTest(output: args.first.map { URL(fileURLWithPath: $0) },
                     example: args.dropFirst().first.map { URL(fileURLWithPath: $0) })
                 print("通过：菜单与三语切换、键盘布局、默认外观、Metal 渲染、音频状态和使用引导。")
-                if args.count > 1 { print("通过：外部模型导入、骨骼动作、模型库重读和切回内置橘猫。") }
+                print("通过：唤醒输入只负责唤醒，起身完成后响应新的键鼠输入。")
+                print("通过：睡眠图标连续上浮、缩小淡出、互不重叠，唤醒时清除。")
+                if args.count > 1 { print("通过：外部模型初次转换、缓存重读、原生骨骼动作和切回内置橘猫。") }
                 exit(0)
             } catch {
                 FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
@@ -27,7 +30,10 @@ enum OrangeCat {
         guard let resources = Bundle.main.resourceURL else { throw PetError.resource("应用资源") }
         let renderer = try PetRenderer(resources: resources)
         try checkMenu(renderer)
+        try checkStandby(renderer, output: output)
+        try checkShortTap(renderer, resources: resources)
         try checkAudioActivity()
+        try checkAnimationTriggers()
         let idle = try renderer.snapshot(input: InputFrame())
         let input = InputFrame(keys: ["KeyW"], presses: ["KeyW"], dx: 28, dy: -11, buttons: 1, clicks: 1)
         let active = try renderer.snapshot(input: input)
@@ -60,6 +66,75 @@ enum OrangeCat {
             }
         }
         if let example { try checkExternalModel(renderer, example: example, output: output) }
+        try checkWakeInput(renderer)
+    }
+
+    private static func checkWakeInput(_ renderer: PetRenderer) throws {
+        func frame(_ input: InputFrame = InputFrame(), dt: Float = 0.1, sleeping: Bool = false) -> PetOverlayFrame {
+            renderer.update(input: input, dt: dt, mouseOnLeft: false, keyboardFacesScreen: false,
+                bubbles: true, music: false, microphoneActive: false, size: CGSize(width: 440, height: 360),
+                sleeping: sleeping)
+        }
+
+        guard frame(dt: 0.35, sleeping: true).sleepIconAnchor == nil,
+              frame(dt: 0.6, sleeping: true).sleepIconAnchor != nil else {
+            throw PetError.resource("睡眠图标只在完全入睡后出现")
+        }
+        let tap = InputFrame(keys: ["KeyW"], presses: ["KeyW"], dx: 24, buttons: 1, clicks: 1)
+        let waking = frame(tap)
+        guard waking.presses.isEmpty, waking.sleepIconAnchor == nil else {
+            throw PetError.resource("起身时清除睡眠图标并等待键鼠联动")
+        }
+        for _ in 0..<4 {
+            guard frame().presses.isEmpty else { throw PetError.resource("起身期间不应触发键鼠联动") }
+        }
+        guard frame().presses.isEmpty else { throw PetError.resource("唤醒输入不应在起身后补播") }
+        guard frame(tap).presses.count == 2 else { throw PetError.resource("起身结束后应响应新的键鼠输入") }
+
+        _ = frame(dt: 1, sleeping: true)
+        guard frame(tap, dt: 1).presses.isEmpty, frame().presses.isEmpty, frame(tap).presses.count == 2 else {
+            throw PetError.resource("起身结束前采集的最后一帧输入只用于唤醒")
+        }
+
+        _ = frame(dt: 1, sleeping: true)
+        _ = frame(tap)
+        _ = frame(InputFrame(protected: true))
+        guard frame(dt: 1).presses.isEmpty, frame(tap).presses.count == 2 else {
+            throw PetError.resource("密码保护期间不触发键鼠联动，解除后正常响应")
+        }
+
+        var wakeInput = WakeInput()
+        let held = InputFrame(keys: ["KeyW"], buttons: 1)
+        guard !wakeInput.forRendering(tap, awake: false).hasActivity,
+              !wakeInput.forRendering(held, awake: true).hasActivity else {
+            throw PetError.resource("唤醒时按住的键和鼠标按钮在醒后仍不触发联动")
+        }
+        let fresh = InputFrame(keys: ["KeyW", "KeyA"], presses: ["KeyA"], dx: 5, buttons: 3, clicks: 2)
+        let filtered = wakeInput.forRendering(fresh, awake: true)
+        guard filtered.keys == ["KeyA"], filtered.presses == ["KeyA"], filtered.dx == 5,
+              filtered.buttons == 2, filtered.clicks == 2 else {
+            throw PetError.resource("唤醒时按住的键鼠不影响醒后的其他输入")
+        }
+        let pressedAgain = wakeInput.forRendering(tap, awake: true)
+        guard pressedAgain.keys == tap.keys, pressedAgain.buttons == tap.buttons else {
+            throw PetError.resource("醒后松开并重新按下的键鼠应正常响应")
+        }
+    }
+
+    private static func checkShortTap(_ renderer: PetRenderer, resources: URL) throws {
+        let directory = resources.appendingPathComponent("orange-cat")
+        let scene = try MeshAsset("scene", at: directory, device: renderer.device)
+        let keyboard = try MeshAsset("keyboard-64", at: directory, device: renderer.device)
+        let key = keyboard.slots["KeyW"]!
+        func motion(_ input: InputFrame) -> (Float, SIMD3<Float>?) {
+            let motion = PetMotion()
+            let (_, _, keys, _) = motion.update(input: input, dt: 1 / 30, mouseOnLeft: false, keyboardFacesScreen: false,
+                bubbles: false, scene: scene, keyboard: keyboard, camera: matrix_identity_float4x4, workstationScale: 1)
+            return (keys[key].position.y, motion.modelTargets.left)
+        }
+        let idle = motion(InputFrame())
+        let tap = motion(InputFrame(presses: ["KeyW"]))
+        guard tap.0 < idle.0, tap.1 != nil else { throw PetError.resource("一帧内的短按驱动键帽和猫爪") }
     }
 
     private static func checkAppearance(_ renderer: PetRenderer, output: URL?) throws {
@@ -132,19 +207,37 @@ enum OrangeCat {
         app.buildStatusMenu(menu, renderer: renderer)
         let expected = [
             "桌宠显隐", "外观", "鼠标用手", "键盘类型", "键盘朝向", "桌宠模型…", "───",
-            "按键气泡", "点击穿透", "鼠标移入隐藏", "密码框暂停监控", "输入监控", "监听状态", "打开输入监控设置…", "───",
-            "桌宠位置", "桌宠大小…", "显示器", "───",
+            "按键气泡", "点击穿透", "鼠标移入隐藏", "全屏时自动隐藏", "密码框暂停监控", "输入监控", "监听状态", "打开输入监控设置…", "───",
+            "桌宠位置", "桌宠大小…", "帧率", "显示器", "───",
             "语言", "登录时启动", "使用引导…", "退出猫咪键盘",
         ]
         let items = menu.items.enumerated().map { index, item in
             if index == 0, ["显示桌宠", "隐藏桌宠"].contains(item.title) { return "桌宠显隐" }
-            if index == 12, !item.isEnabled, item.indentationLevel == 1 { return "监听状态" }
+            if index == 13, !item.isEnabled, item.indentationLevel == 1 { return "监听状态" }
             return item.isSeparatorItem ? "───" : item.title
         }
         guard items == expected, menu.items.last?.keyEquivalent == "q" else { throw PetError.resource("状态栏菜单顺序") }
         guard menu.item(withTitle: "键盘类型")?.submenu?.items.map(\.title)
             == ["64 键", "Mac 紧凑键盘", "84 键", "87 键", "100 键", "104 键", "108 键"]
         else { throw PetError.resource("键盘菜单选项") }
+        guard let rates = menu.item(withTitle: "帧率")?.submenu,
+              rates.items.map(\.title) == ["30 帧", "60 帧", "90 帧", "无限制"],
+              rates.items.last?.state == .on, let action = rates.items[1].action,
+              NSApp.sendAction(action, to: rates.items[1].target, from: rates.items[1]),
+              settings.string(forKey: DesktopFrameRate.preferenceKey) == "60"
+        else { throw PetError.resource("帧率选项和偏好保存") }
+        guard let fullScreen = menu.item(withTitle: "全屏时自动隐藏"), fullScreen.state == .off,
+              let action = fullScreen.action, NSApp.sendAction(action, to: fullScreen.target, from: fullScreen)
+        else { throw PetError.resource("全屏隐藏开关") }
+        app.buildStatusMenu(menu, renderer: renderer)
+        guard menu.item(withTitle: "全屏时自动隐藏")?.state == .on,
+              DesktopApp.collectionBehavior(hideInFullScreen: true).contains(.fullScreenNone),
+              !DesktopApp.collectionBehavior(hideInFullScreen: true).contains(.fullScreenAuxiliary),
+              DesktopApp.collectionBehavior(hideInFullScreen: false).contains(.fullScreenAuxiliary),
+              DesktopApp.ignoresPointer(clickThrough: false, editing: true, hideInFullScreen: true, visible: false),
+              !DesktopApp.ignoresPointer(clickThrough: false, editing: false, hideInFullScreen: true, visible: true),
+              DesktopApp.ignoresPointer(clickThrough: true, editing: false, hideInFullScreen: true, visible: true)
+        else { throw PetError.resource("全屏隐藏时的点击穿透和恢复") }
 
         func verifyLanguageMenu(_ title: String, follow: String, selected: LanguageChoice, quit: String) throws {
             guard let language = menu.item(withTitle: title), menu.items[menu.items.count - 4] === language,
@@ -192,6 +285,99 @@ enum OrangeCat {
         }
     }
 
+    private static func checkStandby(_ renderer: PetRenderer, output: URL?) throws {
+        var standby = StandbyState(at: 0)
+        guard !standby.update(active: false, at: 9.99), !standby.sleeping,
+              standby.update(active: false, at: 10), standby.sleeping,
+              DesktopFrameRate.allCases.allSatisfy({ $0.limit(sleeping: true) == 15 }),
+              standby.update(active: InputFrame(keys: ["KeyW"]).hasActivity, at: 12),
+              !standby.sleeping, DesktopFrameRate.fps60.limit(sleeping: false) == 60,
+              DesktopFrameRate.unlimited.limit(sleeping: false) == nil
+        else { throw PetError.resource("待机计时和醒来后恢复帧率") }
+        var transition = SleepTransition()
+        let halfway = transition.advance(sleeping: true, elapsed: 0.4)
+        let interrupted = transition.advance(sleeping: false, elapsed: 0.1)
+        guard halfway > 0, halfway < 1, interrupted > 0, interrupted < halfway,
+              transition.advance(sleeping: true, elapsed: 1) == 1, transition.finishedSleeping,
+              transition.advance(sleeping: false, elapsed: 0.2) < 1, !transition.finishedSleeping,
+              transition.advance(sleeping: false, elapsed: 1) == 0
+        else { throw PetError.resource("入睡、打断和起身过渡") }
+        for rate in [15, 30, 60] {
+            var pacer = FramePacer()
+            pacer.setLimit(rate)
+            let accepted = (0..<150).filter { pacer.shouldDraw(at: Double($0) / 75) }
+            guard accepted.count == rate * 2 else { throw PetError.resource("75 Hz 屏幕上的绘制限速") }
+        }
+
+        let awake = try renderer.snapshot(input: InputFrame())
+        let halfwayDown = try renderer.snapshot(input: InputFrame(), dt: 0.02, sleepProgress: 0.5)
+        let first = try renderer.snapshot(input: InputFrame(), sleeping: true)
+        let later = try renderer.snapshot(input: InputFrame(), dt: 1.0, sleeping: true)
+        let halfwayUp = try renderer.snapshot(input: InputFrame(), dt: 0.02, sleepProgress: 0.5)
+        let woken = try renderer.snapshot(input: InputFrame())
+        guard let firstPNG = first.representation(using: .png, properties: [:]),
+              let downPNG = halfwayDown.representation(using: .png, properties: [:]),
+              let upPNG = halfwayUp.representation(using: .png, properties: [:]),
+              downPNG != firstPNG, downPNG != awake.representation(using: .png, properties: [:]),
+              upPNG != firstPNG, upPNG != woken.representation(using: .png, properties: [:]),
+              firstPNG == later.representation(using: .png, properties: [:]),
+              firstPNG != awake.representation(using: .png, properties: [:]),
+              firstPNG != woken.representation(using: .png, properties: [:])
+        else { throw PetError.metal("内置模型静止睡姿") }
+        try checkSleepIcon()
+        if let output {
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try firstPNG.write(to: output.appendingPathComponent("sleeping.png"))
+            try downPNG.write(to: output.appendingPathComponent("falling-asleep.png"))
+            try upPNG.write(to: output.appendingPathComponent("waking-up.png"))
+            let floating = try renderer.snapshot(input: InputFrame(), sleeping: true, sleepIconTime: 1.42)
+            guard let png = floating.representation(using: .png, properties: [:]) else {
+                throw PetError.metal("睡眠图标截图")
+            }
+            try png.write(to: output.appendingPathComponent("sleep-icon.png"))
+        }
+    }
+
+    private static func checkSleepIcon() throws {
+        let icon = SleepIcon()
+        let bounds = CGRect(x: 0, y: 0, width: 440, height: 360)
+        let anchor = CGPoint(x: 310, y: 210)
+        let glyphs = icon.layer.sublayers ?? []
+        guard glyphs.count == 2, glyphs.allSatisfy({ $0.contents != nil }) else {
+            throw PetError.resource("缓存两个独立的睡眠图标")
+        }
+        icon.update(from: anchor, at: 10, in: bounds)
+        icon.update(from: anchor, at: 10.36, in: bounds)
+        let first = glyphs[0]
+        let originalY = first.position.y
+        let originalSize = first.bounds.width
+        guard first.opacity == 1, glyphs[1].opacity == 0 else {
+            throw PetError.resource("每次只发出一个睡眠图标")
+        }
+        icon.update(from: anchor, at: 11.42, in: bounds)
+        guard first.position.y > originalY, first.bounds.width < originalSize, first.opacity > 0,
+              first.opacity < 1, glyphs[1].opacity > 0 else {
+            throw PetError.resource("睡眠图标越飘越高、越小、越透明，并持续发出新图标")
+        }
+
+        for viewport in [bounds, CGRect(x: 0, y: 0, width: 160, height: 131),
+                         CGRect(x: 0, y: 0, width: 400, height: 84)] {
+            let highAnchor = CGPoint(x: viewport.maxX - 2, y: viewport.maxY - 2)
+            icon.clear()
+            icon.update(from: highAnchor, at: 0, in: viewport)
+            for frame in 1...90 {
+                icon.update(from: highAnchor, at: Double(frame) / 15, in: viewport)
+                let visible = glyphs.filter { $0.opacity > 0 }
+                guard !visible.isEmpty, visible.allSatisfy({ viewport.contains($0.frame) }),
+                      visible.count == 1 || !visible[0].frame.intersects(visible[1].frame) else {
+                    throw PetError.resource("连续漂浮的睡眠图标留在窗口内且互不重叠")
+                }
+            }
+        }
+        icon.update(from: nil, at: 6.1, in: bounds)
+        guard glyphs.allSatisfy({ $0.opacity == 0 }) else { throw PetError.resource("醒来立即清除睡眠图标") }
+    }
+
     private static func checkExternalModel(_ renderer: PetRenderer, example: URL, output: URL?) throws {
         func snapshot(_ input: InputFrame = InputFrame(), dt: Float = 0) throws -> Data {
             guard let png = try renderer.snapshot(input: input, dt: dt).representation(using: .png, properties: [:])
@@ -201,6 +387,10 @@ enum OrangeCat {
         let library = ModelLibrary(root: FileManager.default.temporaryDirectory
             .appendingPathComponent("orange-cat-smoke-" + UUID().uuidString, isDirectory: true))
         defer { try? FileManager.default.removeItem(at: library.root) }
+        let suite = "local.orangecat.model-smoke." + UUID().uuidString
+        guard let preferences = UserDefaults(suiteName: suite) else { throw PetError.resource("模型测试设置") }
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let app = DesktopApp(settings: preferences, modelLibrary: library, preferredLanguages: { ["zh-CN"] })
         try renderer.selectKeyboard("84")
         let package = try ExternalModelPackage(folder: example)
         let original = try snapshot()
@@ -210,13 +400,12 @@ enum OrangeCat {
             localization: AppLocalization(.simplifiedChinese))
         var appliedID: UUID?
         var applyCount = 0
-        picker.onApply = { id, selected in
-            let model = try selected.map { try renderer.prepareExternalModel($0) }
-            appliedID = try id ?? selected.map(library.install)
+        picker.onApply = { id, selected, prepared in
+            appliedID = try app.applyModel(id, package: selected, prepared: prepared, renderer: renderer)
             applyCount += 1
-            renderer.useExternalModel(model)
             return appliedID
         }
+        picker.onRemove = { try app.removeModel($0, renderer: renderer) }
         func views(in view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap(views)
         }
@@ -237,6 +426,19 @@ enum OrangeCat {
               !use.isEnabled, list.titleOfSelectedItem?.contains(package.name) == true
         else { throw PetError.resource("模型窗口的导入并使用操作") }
         let preview = try snapshot()
+        let fallingAsleep = try renderer.snapshot(input: InputFrame(), sleepProgress: 0.5)
+        let resting = try renderer.snapshot(input: InputFrame(), sleeping: true)
+        let restingLater = try renderer.snapshot(input: InputFrame(), dt: 1, sleeping: true)
+        guard let restingPNG = resting.representation(using: .png, properties: [:]),
+              restingPNG == restingLater.representation(using: .png, properties: [:])
+        else { throw PetError.metal("外部模型静止睡姿") }
+        let manifest = try JSONSerialization.jsonObject(with: Data(package.manifest.utf8)) as? [String: Any]
+        if let animations = manifest?["animations"] as? [String: Any], animations["sleep"] != nil {
+            guard let middle = fallingAsleep.representation(using: .png, properties: [:]),
+                  middle != restingPNG, middle != preview, restingPNG != preview
+            else { throw PetError.metal("外部模型睡姿动画未应用") }
+        }
+        _ = try snapshot()
         let pose = model.poseBuffers[0]
         let initialPose = Data(bytes: pose.contents(), count: pose.length)
         let key = try snapshot(InputFrame(keys: ["KeyW"], presses: ["KeyW"]), dt: 0.08)
@@ -248,8 +450,70 @@ enum OrangeCat {
         let reopened = ModelLibrary(root: library.root)
         guard reopened.items().first?.id == id, try reopened.package(id).glb == package.glb
         else { throw PetError.resource("模型库保存") }
-        renderer.useExternalModel(try renderer.prepareExternalModel(reopened.package(id)))
+        let reloaded = try reopened.loadModel(id, convert: { _ in throw PetError.resource("已导入模型不应重复转换") },
+            prepare: renderer.prepareExternalModel)
+        renderer.useExternalModel(reloaded)
         guard try snapshot() != original else { throw PetError.metal("重启恢复模型") }
+        let modelFolder = reopened.root.appendingPathComponent(id.uuidString)
+        let cache = modelFolder.appendingPathComponent(ExternalModelData.filename)
+        let stored = try PropertyListSerialization.propertyList(from: Data(contentsOf: cache), format: nil)
+        func checkCacheRecovery(_ damagedRecord: [String: Any], preparations: Int, message: String) throws {
+            let damaged = try PropertyListSerialization.data(fromPropertyList: damagedRecord, format: .binary, options: 0)
+            try damaged.write(to: cache, options: .atomic)
+            var repairs = 0
+            var attempts = 0
+            _ = try reopened.loadModel(id, convert: { source in
+                repairs += 1
+                return try renderer.convertExternalModel(source)
+            }, prepare: { data in
+                attempts += 1
+                return try renderer.prepareExternalModel(data)
+            })
+            _ = try reopened.loadModel(id, convert: { _ in throw PetError.resource("修复后的缓存应直接加载") },
+                prepare: renderer.prepareExternalModel)
+            guard repairs == 1, attempts == preparations else { throw PetError.resource(message) }
+        }
+        guard let record = stored as? [String: Any], var meshes = record["primitives"] as? [[String: Any]],
+              let firstMesh = meshes.first, let vertexCount = firstMesh["vertexCount"] as? Int,
+              var indices = firstMesh["indices"] as? Data
+        else { throw PetError.resource("模型几何缓存格式") }
+        var invalidIndex = UInt32(vertexCount).littleEndian
+        let indexSize = MemoryLayout<UInt32>.stride
+        withUnsafeBytes(of: &invalidIndex) { indices.replaceSubrange(0..<indexSize, with: $0) }
+        meshes[0]["indices"] = indices
+        var damagedGeometry = record
+        damagedGeometry["primitives"] = meshes
+        try checkCacheRecovery(damagedGeometry, preparations: 1, message: "越界索引缓存应在准备渲染前重建一次")
+        meshes[0] = firstMesh
+        if let meshIndex = meshes.indices.first(where: { (meshes[$0]["jointCount"] as? Int ?? 0) > 1 }),
+           let jointCount = meshes[meshIndex]["jointCount"] as? Int,
+           var vertices = meshes[meshIndex]["vertices"] as? Data {
+            var invalidJoint = Float(jointCount).bitPattern.littleEndian
+            let jointOffset = 10 * MemoryLayout<Float>.stride
+            withUnsafeBytes(of: &invalidJoint) { vertices.replaceSubrange(jointOffset..<jointOffset + $0.count, with: $0) }
+            meshes[meshIndex]["vertices"] = vertices
+            damagedGeometry["primitives"] = meshes
+            try checkCacheRecovery(damagedGeometry, preparations: 1, message: "越界骨骼索引缓存应在准备渲染前重建一次")
+        }
+        var oldCache = record
+        oldCache["version"] = ExternalModelData.version - 1
+        try checkCacheRecovery(oldCache, preparations: 1, message: "旧版采样器缓存应迁移一次")
+        if var images = record["images"] as? [String: Data], let first = images.keys.first {
+            images[first] = Data("invalid image".utf8)
+            var damagedTextures = record
+            damagedTextures["images"] = images
+            try checkCacheRecovery(damagedTextures, preparations: 2, message: "缓存贴图损坏后只重建一次")
+        }
+        let legacyID = try library.install(package)
+        var conversions = 0
+        _ = try library.loadModel(legacyID, convert: { source in
+            conversions += 1
+            return try renderer.convertExternalModel(source)
+        }, prepare: renderer.prepareExternalModel)
+        _ = try reopened.loadModel(legacyID, convert: { _ in throw PetError.resource("旧模型只需迁移一次") },
+            prepare: renderer.prepareExternalModel)
+        guard conversions == 1 else { throw PetError.resource("旧模型首次补转") }
+        try library.remove(legacyID)
         list.selectItem(at: 0)
         list.sendAction(list.action, to: list.target)
         use.performClick(nil)
@@ -279,7 +543,90 @@ enum OrangeCat {
                   $0.stringValue == "pet.glb 中必須有一個名為 MissingSeatForLanguageTest 的節點。"
               })
         else { throw PetError.resource("模型校验错误即时切换") }
+        if let model = renderer.externalPet, let alternate = model.appearance.skins.first,
+           let component = model.appearance.components.first {
+            let menu = NSMenu()
+            app.buildStatusMenu(menu, renderer: renderer)
+            guard let appearance = menu.item(withTitle: "外观")?.submenu,
+                  let skins = appearance.item(withTitle: "皮肤")?.submenu,
+                  let originalSkin = skins.item(withTitle: "原始外观"),
+                  let alternateSkin = skins.item(withTitle: alternate.name),
+                  let componentItem = appearance.item(withTitle: "组件")?.submenu?.item(withTitle: component.name)
+            else { throw PetError.resource("外部模型外观菜单") }
+            app.selectSkin(originalSkin, renderer: renderer)
+            let originalAppearance = try snapshot()
+            app.selectSkin(alternateSkin, renderer: renderer)
+            let alternateAppearance = try snapshot()
+            let prepared = try ExternalModelData.read(from: modelFolder)
+            let triggerBindings = prepared.rig.triggerAnimations?.bindings ?? []
+            func drawnComponents() -> Set<String> {
+                Set(prepared.primitives.filter { $0.componentIDs.isSubset(of: model.visibleComponents) }
+                    .flatMap(\.componentIDs))
+            }
+            let before = drawnComponents()
+            app.toggleComponent(componentItem, renderer: renderer)
+            let after = drawnComponents()
+            let playsOnce = triggerBindings.contains {
+                $0.trigger == .componentShown && after.contains($0.component) && !before.contains($0.component)
+            }
+            let observesMusic = triggerBindings.contains {
+                $0.trigger == .musicPlaying && after.contains($0.component)
+            }
+            guard model.hasPendingComponentAnimation == playsOnce, model.observesMusic == observesMusic
+            else { throw PetError.resource("外观菜单触发外部模型动画") }
+            let toggledAppearance = try snapshot()
+            guard alternateAppearance != originalAppearance,
+                  before == after || toggledAppearance != alternateAppearance
+            else { throw PetError.metal("外部模型皮肤贴图和部件显隐") }
+            if let output {
+                try alternateAppearance.write(to: output.appendingPathComponent("external-skin.png"))
+            }
+            let visibleComponents = model.visibleComponents
+            let otherID = try app.applyModel(nil, package: package, renderer: renderer)!
+            guard renderer.externalPet?.visibleComponents.contains(component.id) == component.defaultVisible
+            else { throw PetError.resource("新导入模型的默认外观") }
+            _ = try app.applyModel(id, package: package, renderer: renderer)
+            guard renderer.externalPet?.selectedSkin == alternate.id,
+                  renderer.externalPet?.visibleComponents == visibleComponents,
+                  renderer.externalPet?.hasPendingComponentAnimation == false,
+                  try app.removeModel(otherID, renderer: renderer) == id
+            else { throw PetError.resource("外部模型分别保存外观") }
+        }
+        let activeModel = renderer.externalPet
+        for filename in ["pet.glb", "model.json"] {
+            let damagedID = try library.install(package)
+            let stored = library.root.appendingPathComponent(damagedID.uuidString).appendingPathComponent(filename)
+            try Data("damaged".utf8).write(to: stored, options: .atomic)
+            let name = filename == "model.json" ? "未知模型（\(damagedID.uuidString.prefix(8))）" : package.name
+            picker.applyLocalization(AppLocalization(.simplifiedChinese))
+            guard let item = list.itemArray.first(where: { $0.title == name || $0.title == "\(name)（已损坏）" }) else {
+                throw PetError.resource("损坏的已导入模型仍列在模型库中")
+            }
+            list.select(item)
+            list.sendAction(list.action, to: list.target)
+            let controls = views(in: content)
+            guard list.titleOfSelectedItem == "\(name)（已损坏）", !use.isEnabled,
+                  let selected = list.selectedItem, selected.isEnabled, selected.attributedTitle?.length ?? 0 > 0,
+                  controls.compactMap({ $0 as? NSButton }).contains(where: {
+                      $0.title == "移除模型…" && $0.isEnabled && !$0.isHidden
+                  }),
+                  controls.compactMap({ $0 as? NSTextField }).contains(where: {
+                      $0.stringValue.contains("模型可能已损坏")
+                  }) else {
+                throw PetError.resource("损坏模型置灰、保留选择、提示原因并允许移除")
+            }
+            picker.removeModel(damagedID, name: name)
+            guard !reopened.items().contains(where: { $0.id == damagedID }), renderer.externalPet === activeModel,
+                  list.titleOfSelectedItem?.contains("使用中") == true else {
+                throw PetError.resource("损坏模型可移除，并保留正在使用的模型")
+            }
+        }
+        picker.removeModel(id, name: package.name)
+        guard renderer.externalPet == nil, preferences.string(forKey: "activeModel") == nil,
+              reopened.items().isEmpty, list.indexOfSelectedItem == 0
+        else { throw PetError.resource("移除当前模型后自动切回内置橘猫") }
         if let output {
+            try restingPNG.write(to: output.appendingPathComponent("external-sleeping.png"))
             try preview.write(to: output.appendingPathComponent("external-idle.png"))
             try key.write(to: output.appendingPathComponent("external-keyboard.png"))
             try mouse.write(to: output.appendingPathComponent("external-mouse.png"))
@@ -325,6 +672,60 @@ enum OrangeCat {
         guard opened, relaxed else { throw PetError.resource("麦克风使用状态触发说话循环") }
         for _ in 0..<12 { _ = mouth.update(microphoneActive: false, dt: 1 / 30) }
         guard mouth.opening == 0 else { throw PetError.resource("停止使用后闭口") }
+    }
+
+    private static func checkAnimationTriggers() throws {
+        func node(_ parent: Int, _ x: Float = 0) -> ExternalModelRigData.Node {
+            .init(parent: parent, position: [x, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1], weights: [])
+        }
+        func clip(_ start: Float, _ end: Float) -> ExternalModelRigData.Clip {
+            .init(duration: 1, tracks: [
+                .init(node: 9, property: .position, interpolation: .linear,
+                      times: [0, 1], values: [start, 0, 0, end, 0, 0]),
+            ])
+        }
+        let data = ExternalModelRigData(
+            nodes: [node(-1), node(0, 1), node(1, 1), node(2, 1), node(3),
+                    node(0, -1), node(5, -1), node(6, -1), node(7), node(0)],
+            meshes: [.init(node: 9, skin: nil)],
+            arms: [.init(nodes: [1, 2, 3, 4], followForearm: false), .init(nodes: [5, 6, 7, 8], followForearm: false)],
+            idle: nil, sleep: nil, triggerAnimations: .init(bindings: [
+                .init(trigger: .componentShown, component: "headset", clip: 0),
+                .init(trigger: .musicPlaying, component: "headset", clip: 1),
+            ], clips: [clip(1, 2), clip(3, 4)]))
+        let rig = try ExternalModelRig(data, poseLength: 16)
+        let worn: Set<String> = ["headset"]
+        func frame(_ components: Set<String> = ["headset"], music: Bool = false, sleep: Float = 0) -> Float {
+            var matrix = matrix_identity_float4x4
+            withUnsafeMutableBytes(of: &matrix) { bytes in
+                rig.update(right: nil, left: nil, dt: 0.5, sleep: sleep, musicPlaying: music,
+                    visibleComponents: components, primitives: [.init(matrixOffset: 0, morphOffset: 0)],
+                    matrixCount: 1, into: bytes.baseAddress!)
+            }
+            return matrix.position.x
+        }
+        rig.updateComponentVisibility(from: [], to: worn, animate: false)
+        guard frame() == 0, !rig.hasPendingComponentAnimation,
+              rig.observesMusic(visibleComponents: worn), !rig.observesMusic(visibleComponents: []),
+              frame(music: true) == 3 else { throw PetError.resource("恢复佩戴状态时只响应音频播放") }
+        rig.updateComponentVisibility(from: worn, to: [], animate: true)
+        rig.updateComponentVisibility(from: [], to: worn, animate: true)
+        guard frame(music: true, sleep: 1) == 0, rig.hasPendingComponentAnimation,
+              frame(music: true) == 1, frame(music: true) == 1.5, frame(music: true) == 2,
+              !rig.hasPendingComponentAnimation, frame(music: true) == 3,
+              frame(music: true) == 3.5, frame(music: true) == 3
+        else { throw PetError.resource("戴入动画播一次后进入音乐循环") }
+        guard frame() == 0, frame(music: true) == 3 else { throw PetError.resource("音乐停播并恢复循环") }
+        rig.updateComponentVisibility(from: worn, to: [], animate: true)
+        guard frame([], music: true) == 0 else { throw PetError.resource("摘下耳机停止循环") }
+        rig.updateComponentVisibility(from: [], to: worn, animate: true)
+        guard frame() == 1 else { throw PetError.resource("重新佩戴播放戴入动作") }
+        rig.updateComponentVisibility(from: worn, to: [], animate: true)
+        guard frame([], music: true) == 0, !rig.hasPendingComponentAnimation
+        else { throw PetError.resource("摘下耳机取消尚未完成的戴入动画") }
+        rig.updateComponentVisibility(from: [], to: worn, animate: true)
+        guard frame(music: true) == 1, frame() == 1.5, frame() == 2, frame() == 0
+        else { throw PetError.resource("戴入完成时音乐已停则不进入循环") }
     }
 
     private static func checkGuide(output: URL?) throws {

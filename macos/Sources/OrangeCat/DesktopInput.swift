@@ -10,12 +10,17 @@ struct InputFrame {
     var buttons: UInt8 = 0
     var clicks: UInt8 = 0
     var protected = false
+
+    var hasActivity: Bool {
+        !protected && (!keys.isEmpty || !presses.isEmpty || dx != 0 || dy != 0 || buttons != 0 || clicks != 0)
+    }
 }
 
 final class DesktopInput {
     var enabled = false
     var pauseForPassword = true
     var onGuideActivity: ((GuideActivity) -> Void)?
+    var onInputActivity: (() -> Void)?
     private(set) var permitted = false
     private var frame = InputFrame()
     private var tap: CFMachPort?
@@ -130,7 +135,10 @@ final class DesktopInput {
             let dy = Float(event.getIntegerValueField(.mouseEventDeltaY))
             frame.dx = clamp(frame.dx + dx, 16_384)
             frame.dy = clamp(frame.dy + dy, 16_384)
-            if dx != 0 || dy != 0 { onGuideActivity?(.mouse) }
+            if dx != 0 || dy != 0 {
+                onGuideActivity?(.mouse)
+                onInputActivity?()
+            }
         case .leftMouseDown, .leftMouseUp:
             setButton(1, down: type == .leftMouseDown)
         case .rightMouseDown, .rightMouseUp:
@@ -149,6 +157,7 @@ final class DesktopInput {
                 frame.keys.append(key)
                 if frame.presses.count < 128 { frame.presses.append(key) }
                 onGuideActivity?(.keyboard)
+                onInputActivity?()
             }
         } else {
             frame.keys.removeAll { $0 == key }
@@ -159,6 +168,7 @@ final class DesktopInput {
         if down {
             frame.clicks |= mask & ~frame.buttons
             frame.buttons |= mask
+            onInputActivity?()
         } else {
             frame.buttons &= ~mask
         }

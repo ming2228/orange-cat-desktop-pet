@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { createExternalRig, inspectModelGlb, parseModelManifest, verifyNodeNames } from '../src/external-model.mjs';
+import { componentNodeIndex, prepareAppearance, textureMap } from './native-model-appearance.mjs';
 
 // JavaScriptCore provides the ECMAScript runtime, without browser text or image APIs.
 globalThis.TextDecoder ??= class {
@@ -84,12 +85,88 @@ function prepareMesh(mesh, matrixOffset, morphOffset) {
   }
   return {
     vertices, indices, matrixOffset, jointCount, deltas, morphOffset, morphCount, vertexCount: position.count,
-    maps: maps.map(map => map ? { image: map.image, wrapS: map.wrapS, wrapT: map.wrapT } : null),
+    maps: maps.map(map => map ? textureMap(map) : null),
     roughness: material.roughness ?? 1, metalness: material.metalness ?? 0,
     normalScale: material.normalScale?.toArray() ?? [1, 1], occlusion: material.aoMapIntensity ?? 1,
     alphaTest: material.alphaTest, transparent: material.transparent,
     unlit: Boolean(material.isMeshBasicMaterial), doubleSided: material.side === THREE.DoubleSide,
     emissive: material.emissive?.clone().multiplyScalar(material.emissiveIntensity).toArray() ?? [0, 0, 0],
+  };
+}
+
+function exportRig(root, meshes, clips, manifest) {
+  const nodes = [];
+  const ids = new Map();
+  root.traverse(node => {
+    ids.set(node, nodes.length);
+    nodes.push({
+      parent: ids.get(node.parent) ?? -1,
+      position: node.position.toArray(), rotation: node.quaternion.toArray(), scale: node.scale.toArray(),
+      weights: node.morphTargetInfluences ?? [],
+    });
+  });
+  function animation(clip) {
+    if (!clip) return null;
+    const properties = { position: 'position', quaternion: 'rotation', scale: 'scale', morphTargetInfluences: 'weights' };
+    return {
+      duration: clip.duration,
+      tracks: clip.tracks.flatMap(track => {
+        const binding = THREE.PropertyBinding.parseTrackName(track.name);
+        const node = ids.get(THREE.PropertyBinding.findNode(root.children[0], binding.nodeName));
+        const property = properties[binding.propertyName];
+        if (node === undefined || !property) return [];
+        const interpolation = track.createInterpolant.isInterpolantFactoryMethodGLTFCubicSpline
+          ? 'cubic' : track.getInterpolation() === THREE.InterpolateDiscrete ? 'step' : 'linear';
+        return [{ node, property, interpolation, times: Array.from(track.times), values: Array.from(track.values) }];
+      }),
+    };
+  }
+  const arms = ['left', 'right'].map(side => ({
+    nodes: ['shoulder', 'elbow', 'wrist', 'contact'].map(role => ids.get(root.getObjectByName(manifest.arms[side][role]))),
+    followForearm: manifest.arms[side].followForearm ?? false,
+  }));
+  let triggerAnimations = null;
+  if (manifest.animations?.triggers?.length) {
+    const protectedNodes = new Set();
+    for (let node of [ids.get(root.getObjectByName(manifest.seat)), ...arms.flatMap(arm => arm.nodes)]) {
+      while (node >= 0 && !protectedNodes.has(node)) {
+        protectedNodes.add(node);
+        node = nodes[node].parent;
+      }
+    }
+    const referencedClips = new Map();
+    const bindings = manifest.animations.triggers.map(({ trigger, component, clip: name }) => {
+      if (!referencedClips.has(name)) {
+        const matches = clips.filter(clip => clip.name === name);
+        const clip = matches.length === 1 ? animation(matches[0]) : null;
+        if (!clip?.tracks.length || !Number.isFinite(clip.duration) || clip.duration <= 0 ||
+            clip.tracks.length !== matches[0].tracks.length) {
+          throw new Error('触发动画片段无效，请检查名称、时长及动画节点。');
+        }
+        if (clip.tracks.some(track => protectedNodes.has(track.node))) {
+          throw new Error('触发动画需避开座位标记、前肢控制节点及其祖先。');
+        }
+        referencedClips.set(name, { index: referencedClips.size, clip });
+      }
+      return { trigger, component, clip: referencedClips.get(name).index };
+    });
+    triggerAnimations = { bindings, clips: Array.from(referencedClips.values(), entry => entry.clip) };
+  }
+  return {
+    nodes,
+    meshes: meshes.map(mesh => ({
+      node: ids.get(mesh),
+      skin: mesh.isSkinnedMesh ? {
+        joints: mesh.skeleton.bones.map(node => ids.get(node)),
+        inverseBinds: mesh.skeleton.boneInverses.map(matrix => matrix.toArray()),
+        bind: mesh.bindMatrix.toArray(),
+        detachedInverse: mesh.bindMode === THREE.DetachedBindMode ? mesh.bindMatrixInverse.toArray() : null,
+      } : null,
+    })),
+    arms,
+    idle: animation(clips.find(clip => clip.name === manifest.animations?.idle)),
+    sleep: animation(clips.find(clip => clip.name === manifest.animations?.sleep)),
+    triggerAnimations,
   };
 }
 
@@ -102,13 +179,40 @@ export async function loadNativeModel(manifestText, data) {
   const images = [];
   const loader = new GLTFLoader(manager);
   loader.register(parser => ({
-    name: 'nativeEmbeddedImages',
+    name: 'nativeModelResources',
+    beforeRoot() {
+      const needsStableAnimationNames = Boolean(
+        manifest.animations?.idle || manifest.animations?.sleep || manifest.animations?.triggers?.length,
+      );
+      const nodes = parser.json.nodes ?? [];
+      if (needsStableAnimationNames) {
+        const usedNames = new Set(nodes.map(node => THREE.PropertyBinding.sanitizeNodeName(node.name ?? '')));
+        nodes.forEach((node, index) => {
+          if (node.name) return;
+          // Animation bindings and the active scene can refer to separate copies of this node.
+          let name = '__catKeyboardUnnamed_' + index;
+          while (usedNames.has(name)) name += '_';
+          usedNames.add(name);
+          node.name = name;
+        });
+      }
+      if (!manifest.appearance?.components?.length) return;
+      // Three.js copies userData when a node is shared by multiple scenes.
+      nodes.forEach((node, index) => {
+        node.extras = { ...node.extras, [componentNodeIndex]: index };
+      });
+    },
     loadTexture(index) {
       const definition = parser.json.textures[index];
       const source = parser.json.images[definition.source];
       const sampler = parser.json.samplers?.[definition.sampler];
       const address = mode => ({ 33071: THREE.ClampToEdgeWrapping, 33648: THREE.MirroredRepeatWrapping }[mode]
         ?? THREE.RepeatWrapping);
+      const filter = {
+        9728: THREE.NearestFilter, 9729: THREE.LinearFilter,
+        9984: THREE.NearestMipmapNearestFilter, 9985: THREE.LinearMipmapNearestFilter,
+        9986: THREE.NearestMipmapLinearFilter, 9987: THREE.LinearMipmapLinearFilter,
+      };
       images[definition.source] ??= parser.getDependency('bufferView', source.bufferView)
         .then(buffer => ({ data: new Uint8Array(buffer), index: definition.source }));
       return images[definition.source].then(image => {
@@ -116,6 +220,8 @@ export async function loadNativeModel(manifestText, data) {
         texture.flipY = false;
         texture.wrapS = address(sampler?.wrapS);
         texture.wrapT = address(sampler?.wrapT);
+        texture.minFilter = filter[sampler?.minFilter] ?? THREE.LinearMipmapLinearFilter;
+        texture.magFilter = sampler?.magFilter === 9728 ? THREE.NearestFilter : THREE.LinearFilter;
         parser.associations.set(texture, { textures: index });
         return texture;
       });
@@ -127,6 +233,7 @@ export async function loadNativeModel(manifestText, data) {
   if (manifest.animations?.idle && parsed.animations.filter(clip => clip.name === manifest.animations.idle).length !== 1) {
     throw new Error('待机动画名称必须唯一。');
   }
+  const appearance = await prepareAppearance(manifest.appearance, document, parsed.parser, parsed.scene);
   const rig = createExternalRig(parsed.scene, parsed.animations, manifest, parsed.scenes);
   let matrixCount = 0;
   let morphCount = 0;
@@ -145,7 +252,7 @@ export async function loadNativeModel(manifestText, data) {
         targets > 64 || morphValues > 8_000_000) {
       throw new Error('模型的网格、骨骼或变形目标总量超过限制。');
     }
-    const primitive = prepareMesh(mesh, matrixCount, morphCount);
+    const primitive = { ...prepareMesh(mesh, matrixCount, morphCount), ...appearance.meshes.get(mesh) };
     matrixCount += primitive.jointCount;
     morphCount += primitive.morphCount;
     meshes.push(mesh);
@@ -155,11 +262,16 @@ export async function loadNativeModel(manifestText, data) {
   const pose = new Float32Array(matrixCount * 16 + morphCount);
   const root = new THREE.Matrix4();
   const matrix = new THREE.Matrix4();
+  let previousProgress = 0;
   return {
     primitives, matrixCount, poseLength: pose.length, workstationScale: rig.workstationScale,
-    update(right, left, dt) {
+    appearance: appearance.catalog,
+    rigData: exportRig(rig.root, meshes, parsed.animations, manifest),
+    update(right, left, dt, sleepProgress = 0) {
+      if (sleepProgress === 1 && previousProgress === 1) return pose;
       rig.update({ left: left ? new THREE.Vector3(...left) : null,
-        right: right ? new THREE.Vector3(...right) : null, dt });
+        right: right ? new THREE.Vector3(...right) : null, dt, sleepProgress });
+      previousProgress = sleepProgress;
       rig.root.updateMatrixWorld(true);
       for (let i = 0; i < meshes.length; ++i) {
         const mesh = meshes[i];

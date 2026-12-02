@@ -12,7 +12,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var content: PetView?
     private var panel: NSPanel?
     private var guide: UsageGuide?
-    private let modelLibrary = ModelLibrary()
+    private let modelLibrary: ModelLibrary
     private var modelPicker: ModelPicker?
     private var activeModelID: UUID?
     private var statusItem: NSStatusItem?
@@ -21,11 +21,15 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var editing = false
     private var faded = false
     private var previousFrame: TimeInterval?
+    private var standby = StandbyState(at: ProcessInfo.processInfo.systemUptime)
+    private var framePacer = FramePacer()
     private static let guideCompleted = "guideCompleted"
     private static let activeModel = "activeModel"
 
-    init(settings: UserDefaults = .standard, preferredLanguages: @escaping () -> [String] = { Locale.preferredLanguages }) {
+    init(settings: UserDefaults = .standard, modelLibrary: ModelLibrary = ModelLibrary(),
+         preferredLanguages: @escaping () -> [String] = { Locale.preferredLanguages }) {
         self.settings = settings
+        self.modelLibrary = modelLibrary
         self.preferredLanguages = preferredLanguages
         let choice = settings.string(forKey: LanguageChoice.preferenceKey).flatMap(LanguageChoice.init(rawValue:)) ?? .system
         localization = AppLocalization(choice, preferredLanguages: preferredLanguages())
@@ -37,7 +41,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private enum Option: String {
-        case visible, input, pauseForPassword, bubbles, clickThrough, hideOnHover, leftHand, keyboardFacesScreen
+        case visible, input, pauseForPassword, bubbles, clickThrough, hideOnHover, hideInFullScreen, leftHand, keyboardFacesScreen
     }
 
     private enum Position: String, CaseIterable {
@@ -79,6 +83,11 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let link = content.displayLink(target: self, selector: #selector(renderFrame(_:)))
                 link.add(to: .main, forMode: .common)
                 displayLink = link
+                updateFrameRate()
+            }
+            monitor.onInputActivity = { [weak self] in
+                guard let self, self.standby.sleeping else { return }
+                self.updateStandby(active: true, at: ProcessInfo.processInfo.systemUptime)
             }
             let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in self?.maintainDesktop() }
             timer.tolerance = 0.008
@@ -107,13 +116,14 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.hidesOnDeactivate = false
         panel.isFloatingPanel = true
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isReleasedWhenClosed = false
         let view = PetView(metal: metal, localization: localization)
         view.onFinishDrag = { [weak self] in self?.finishDrag() }
         panel.contentView = view
         self.panel = panel
         content = view
+        NotificationCenter.default.addObserver(self, selector: #selector(windowOcclusionChanged),
+            name: NSWindow.didChangeOcclusionStateNotification, object: panel)
     }
 
     private func configureMenu() {
@@ -167,10 +177,12 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let text = localization
         add(menu, text(enabled(.visible) ? "隐藏桌宠" : "显示桌宠"), #selector(toggle(_:)), Option.visible.rawValue)
-        if let renderer, renderer.externalPet == nil {
-            addAppearanceMenu(to: menu, renderer: renderer)
-        } else if renderer != nil {
-            add(menu, text("外观"), nil).isEnabled = false
+        if let renderer {
+            if let model = renderer.externalPet {
+                addExternalAppearanceMenu(to: menu, model: model)
+            } else {
+                addAppearanceMenu(to: menu, renderer: renderer)
+            }
         }
         let hand = submenu(menu, text("鼠标用手"))
         add(hand, text("右手操作"), #selector(setMouseHand(_:)), "right", state: !enabled(.leftHand))
@@ -190,6 +202,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu, text("点击穿透"), #selector(toggle(_:)), Option.clickThrough.rawValue, state: enabled(.clickThrough))
         add(menu, text("鼠标移入隐藏"), #selector(toggle(_:)), Option.hideOnHover.rawValue, state: enabled(.hideOnHover))
             .isEnabled = enabled(.clickThrough)
+        add(menu, text("全屏时自动隐藏"), #selector(toggle(_:)), Option.hideInFullScreen.rawValue, state: enabled(.hideInFullScreen))
         add(menu, text("密码框暂停监控"), #selector(toggle(_:)), Option.pauseForPassword.rawValue,
             state: enabled(.pauseForPassword))
         add(menu, text("输入监控"), #selector(toggle(_:)), Option.input.rawValue, state: enabled(.input))
@@ -208,6 +221,11 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 state: currentScreen.map { savedPosition(for: $0) } == position)
         }
         add(menu, text("桌宠大小…"), #selector(changeSize))
+        let rates = submenu(menu, text("帧率"))
+        for option in DesktopFrameRate.allCases {
+            let title = option.limit(sleeping: false).map { text("%ld 帧", $0) } ?? text("无限制")
+            add(rates, title, #selector(selectFrameRate(_:)), option.rawValue, state: frameRate == option)
+        }
         let displays = submenu(menu, text("显示器"))
         for (index, screen) in NSScreen.screens.enumerated() {
             let name = text("%@（%ld）", screen.localizedName, index + 1)
@@ -261,6 +279,44 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         "appearance." + renderer.appearance.model + "." + setting
     }
 
+    private func addExternalAppearanceMenu(to menu: NSMenu, model: ExternalPet) {
+        let catalog = model.appearance
+        guard !catalog.skins.isEmpty || !catalog.components.isEmpty else {
+            add(menu, localization("外观"), nil).isEnabled = false
+            return
+        }
+        let appearance = submenu(menu, localization("外观"))
+        if !catalog.skins.isEmpty {
+            let skins = submenu(appearance, localization("皮肤"))
+            add(skins, localization("原始外观"), #selector(selectSkin(_:)), "original", state: model.selectedSkin == "original")
+            for skin in catalog.skins {
+                add(skins, skin.name, #selector(selectSkin(_:)), skin.id, state: model.selectedSkin == skin.id)
+            }
+        }
+        if !catalog.components.isEmpty {
+            let components = submenu(appearance, localization("组件"))
+            for component in catalog.components {
+                add(components, component.name, #selector(toggleComponent(_:)), component.id,
+                    state: model.visibleComponents.contains(component.id))
+            }
+        }
+    }
+
+    private func externalAppearanceKey(_ id: UUID, _ setting: String) -> String {
+        "external-appearance." + id.uuidString + "." + setting
+    }
+
+    private func restoreExternalAppearance(_ id: UUID, _ model: ExternalPet) {
+        model.selectAppearance(skin: settings.string(forKey: externalAppearanceKey(id, "skin")),
+            components: settings.stringArray(forKey: externalAppearanceKey(id, "visible-components")))
+    }
+
+    private func saveExternalAppearance(_ id: UUID, _ model: ExternalPet) {
+        settings.set(model.selectedSkin, forKey: externalAppearanceKey(id, "skin"))
+        settings.set(model.visibleComponents.sorted(), forKey: externalAppearanceKey(id, "visible-components"))
+        modelPicker?.refreshAppearance(for: id)
+    }
+
     private func restoreAppearance(_ renderer: PetRenderer) throws {
         if let skin = settings.string(forKey: appearanceKey(renderer, "skin")) {
             try renderer.selectSkin(skin)
@@ -278,11 +334,51 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let saved = settings.string(forKey: Self.activeModel),
               let id = UUID(uuidString: saved) else { return }
         do {
-            renderer.useExternalModel(try renderer.prepareExternalModel(modelLibrary.package(id)))
-            activeModelID = id
+            let model = try modelLibrary.loadModel(id, convert: renderer.convertExternalModel,
+                prepare: renderer.prepareExternalModel)
+            activateModel(model, id: id, renderer: renderer)
         } catch {
             NSLog("无法恢复桌宠模型：%@", error.localizedDescription)
         }
+    }
+
+    private func activateModel(_ model: ExternalPet?, id: UUID?, renderer: PetRenderer) {
+        if let id, let model { restoreExternalAppearance(id, model) }
+        activeModelID = id
+        settings.set(id?.uuidString, forKey: Self.activeModel)
+        renderer.useExternalModel(model)
+        content?.clearBubbles()
+        content?.clearMusicNotes()
+        content?.clearSleepIcon()
+    }
+
+    func applyModel(_ id: UUID?, package: ExternalModelPackage?, prepared: ExternalModelData? = nil,
+                    renderer: PetRenderer) throws -> UUID? {
+        if let id {
+            let model = try modelLibrary.loadModel(id, convert: renderer.convertExternalModel,
+                prepare: renderer.prepareExternalModel)
+            activateModel(model, id: id, renderer: renderer)
+            return id
+        }
+        if let package {
+            let data = try prepared ?? renderer.convertExternalModel(package)
+            let model = try renderer.prepareExternalModel(data)
+            let installed = try modelLibrary.install(package, prepared: data)
+            activateModel(model, id: installed, renderer: renderer)
+            return installed
+        }
+        activateModel(nil, id: nil, renderer: renderer)
+        return nil
+    }
+
+    func removeModel(_ id: UUID, renderer: PetRenderer) throws -> UUID? {
+        try modelLibrary.remove(id)
+        if activeModelID == id { activateModel(nil, id: nil, renderer: renderer) }
+        else if settings.string(forKey: Self.activeModel) == id.uuidString { settings.removeObject(forKey: Self.activeModel) }
+        for setting in ["skin", "visible-components"] {
+            settings.removeObject(forKey: externalAppearanceKey(id, setting))
+        }
+        return activeModelID
     }
 
     @objc private func showModelPicker() {
@@ -295,20 +391,15 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let picker = try ModelPicker(library: modelLibrary, resources: resources, activeID: activeModelID,
                 keyboard: settings.string(forKey: "keyboard") ?? "64", mouseOnLeft: enabled(.leftHand),
                 keyboardFacesScreen: enabled(.keyboardFacesScreen), skin: renderer.selectedSkin,
-                components: renderer.visibleComponents, localization: localization)
-            picker.onApply = { [weak self] id, package in
+                components: renderer.visibleComponents, localization: localization,
+                restoreAppearance: { [weak self] id, model in self?.restoreExternalAppearance(id, model) })
+            picker.onApply = { [weak self] id, package, prepared in
                 guard let self, let renderer = self.renderer else { throw ModelImportError("桌宠已关闭。") }
-                let model = try package.map { try renderer.prepareExternalModel($0) }
-                let destination: UUID?
-                if let id { destination = id }
-                else if let package { destination = try self.modelLibrary.install(package) }
-                else { destination = nil }
-                self.activeModelID = destination
-                self.settings.set(destination?.uuidString, forKey: Self.activeModel)
-                renderer.useExternalModel(model)
-                self.content?.clearBubbles()
-                self.content?.clearMusicNotes()
-                return destination
+                return try self.applyModel(id, package: package, prepared: prepared, renderer: renderer)
+            }
+            picker.onRemove = { [weak self] id in
+                guard let self, let renderer = self.renderer else { throw ModelImportError("桌宠已关闭。") }
+                return try self.removeModel(id, renderer: renderer)
             }
             picker.onClose = { [weak self] in self?.modelPicker = nil }
             modelPicker = picker
@@ -317,7 +408,16 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func selectSkin(_ item: NSMenuItem) {
-        guard let renderer, let id = item.representedObject as? String else { return }
+        if let renderer { selectSkin(item, renderer: renderer) }
+    }
+
+    func selectSkin(_ item: NSMenuItem, renderer: PetRenderer) {
+        guard let id = item.representedObject as? String else { return }
+        if let model = renderer.externalPet, let activeModelID {
+            model.selectAppearance(skin: id, components: Array(model.visibleComponents))
+            saveExternalAppearance(activeModelID, model)
+            return
+        }
         do {
             try renderer.selectSkin(id)
             settings.set(renderer.selectedSkin, forKey: appearanceKey(renderer, "skin"))
@@ -325,7 +425,21 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleComponent(_ item: NSMenuItem) {
-        guard let renderer, let id = item.representedObject as? String else { return }
+        if let renderer { toggleComponent(item, renderer: renderer) }
+    }
+
+    func toggleComponent(_ item: NSMenuItem, renderer: PetRenderer) {
+        guard let id = item.representedObject as? String else { return }
+        if let model = renderer.externalPet, let activeModelID {
+            var components = model.visibleComponents
+            if components.remove(id) == nil { components.insert(id) }
+            model.selectAppearance(skin: model.selectedSkin, components: Array(components), animateComponentChanges: true)
+            if model.hasPendingComponentAnimation {
+                updateStandby(active: true, at: ProcessInfo.processInfo.systemUptime)
+            }
+            saveExternalAppearance(activeModelID, model)
+            return
+        }
         renderer.setComponent(id, visible: !renderer.visibleComponents.contains(id))
         settings.set(renderer.visibleComponents.sorted(), forKey: appearanceKey(renderer, "visible-components"))
         if !renderer.headphonesVisible { content?.clearMusicNotes() }
@@ -386,7 +500,10 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.enabled = enabled(.input)
         monitor.pauseForPassword = enabled(.pauseForPassword)
         monitor.refresh()
-        panel?.ignoresMouseEvents = enabled(.clickThrough) && !editing
+        if let panel {
+            panel.collectionBehavior = Self.collectionBehavior(hideInFullScreen: enabled(.hideInFullScreen))
+            updatePointerBehavior(panel)
+        }
         if !enabled(.bubbles) { content?.clearBubbles() }
         if editing || enabled(.visible) {
             panel?.orderFrontRegardless()
@@ -396,6 +513,23 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             content?.clearBubbles()
             previousFrame = nil
         }
+    }
+
+    static func collectionBehavior(hideInFullScreen: Bool) -> NSWindow.CollectionBehavior {
+        [.canJoinAllSpaces, hideInFullScreen ? .fullScreenNone : .fullScreenAuxiliary, .ignoresCycle]
+    }
+
+    static func ignoresPointer(clickThrough: Bool, editing: Bool, hideInFullScreen: Bool, visible: Bool) -> Bool {
+        (hideInFullScreen && !visible) || (clickThrough && !editing)
+    }
+
+    private func updatePointerBehavior(_ panel: NSPanel) {
+        panel.ignoresMouseEvents = Self.ignoresPointer(clickThrough: enabled(.clickThrough), editing: editing,
+            hideInFullScreen: enabled(.hideInFullScreen), visible: panel.occlusionState.contains(.visible))
+    }
+
+    @objc private func windowOcclusionChanged() {
+        if let panel { updatePointerBehavior(panel) }
     }
 
     private func updateHover() {
@@ -415,6 +549,41 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return panel.isVisible && panel.occlusionState.contains(.visible) && !faded
     }
 
+    private var frameRate: DesktopFrameRate {
+        settings.string(forKey: DesktopFrameRate.preferenceKey).flatMap(DesktopFrameRate.init(rawValue:)) ?? .unlimited
+    }
+
+    @objc private func selectFrameRate(_ item: NSMenuItem) {
+        guard let code = item.representedObject as? String, let selected = DesktopFrameRate(rawValue: code) else { return }
+        settings.set(selected.rawValue, forKey: DesktopFrameRate.preferenceKey)
+        updateFrameRate()
+    }
+
+    private func updateFrameRate() {
+        guard let displayLink else { return }
+        guard let limit = frameRate.limit(sleeping: standby.sleeping && renderer?.isFullyAsleep == true) else {
+            framePacer.setLimit(nil)
+            displayLink.preferredFrameRateRange = .default
+            return
+        }
+        let maximum = panel?.screen?.maximumFramesPerSecond ?? limit
+        let cappedRate = min(limit, maximum > 0 ? maximum : limit)
+        framePacer.setLimit(cappedRate)
+        let fps = Float(cappedRate)
+        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: fps, maximum: fps, preferred: fps)
+    }
+
+    private func updateStandby(active: Bool, at time: TimeInterval) {
+        guard standby.update(active: active, at: time) else { return }
+        if standby.sleeping {
+            content?.clearBubbles()
+            content?.clearMusicNotes()
+        } else {
+            content?.clearSleepIcon()
+        }
+        updateFrameRate()
+    }
+
     private func maintainDesktop() {
         updateHover()
         let visible = canRender
@@ -422,26 +591,40 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         displayLink?.isPaused = !visible
         if !visible {
             _ = monitor.read(at: now)
+            content?.clearSleepIcon()
             previousFrame = nil
+            framePacer.reset()
         }
-        let canShowMusic = visible && renderer?.headphonesVisible == true
-        audioActivity.update(eligible: canShowMusic, observeMicrophone: renderer?.microphoneHeadphonesVisible == true, at: now)
-        if !canShowMusic { content?.clearMusicNotes() }
+        let canShowMusicNotes = visible && renderer?.headphonesVisible == true
+        let observesMusic = canShowMusicNotes || (visible && renderer?.externalPet?.observesMusic == true)
+        audioActivity.update(eligible: observesMusic, observeMicrophone: renderer?.microphoneHeadphonesVisible == true, at: now)
+        if !canShowMusicNotes { content?.clearMusicNotes() }
+        if audioActivity.isPlaying || audioActivity.otherMicrophoneActive {
+            updateStandby(active: true, at: now)
+        }
         updateGuide()
     }
 
     @objc private func renderFrame(_ link: CADisplayLink) {
         let now = ProcessInfo.processInfo.systemUptime
         guard canRender, let content, let renderer else { return }
-        let input = monitor.read(at: now)
         let frameTime = link.targetTimestamp
-        let elapsed = Float(min(0.05, max(0, frameTime - (previousFrame ?? link.timestamp))))
+        guard framePacer.shouldDraw(at: frameTime) else { return }
+        let input = monitor.read(at: now)
+        let animatingComponent = renderer.externalPet?.hasPendingComponentAnimation == true
+        updateStandby(active: input.hasActivity || audioActivity.isPlaying || audioActivity.otherMicrophoneActive ||
+            animatingComponent, at: now)
+        let elapsed = Float(min(0.10, max(0, frameTime - (previousFrame ?? link.timestamp))))
         previousFrame = frameTime
         if input.protected { content.clearBubbles() }
         let shouldEmitMusic = audioActivity.isPlaying && content.musicNotesDue(at: frameTime)
+        let wasFullyAsleep = renderer.isFullyAsleep
         let overlays = renderer.update(input: input, dt: elapsed, mouseOnLeft: enabled(.leftHand),
             keyboardFacesScreen: enabled(.keyboardFacesScreen), bubbles: enabled(.bubbles),
-            music: shouldEmitMusic, microphoneActive: audioActivity.otherMicrophoneActive, size: content.bounds.size)
+            music: shouldEmitMusic, microphoneActive: audioActivity.otherMicrophoneActive, size: content.bounds.size,
+            sleeping: standby.sleeping, musicPlaying: audioActivity.isPlaying)
+        if renderer.isFullyAsleep != wasFullyAsleep { updateFrameRate() }
+        content.updateSleepIcon(from: overlays.sleepIconAnchor, at: frameTime)
         for (label, point) in overlays.presses { content.addBubble(label, at: point) }
         if !overlays.musicAnchors.isEmpty { content.addMusicNotes(from: overlays.musicAnchors, at: frameTime) }
     }
@@ -488,9 +671,12 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
         content?.updateDrawableSize()
         updateHover()
+        updateFrameRate()
     }
 
-    @objc private func screenChanged() { updatePlacement() }
+    @objc private func screenChanged() {
+        updatePlacement()
+    }
 
     @objc private func setDisplay(_ item: NSMenuItem) {
         if editing { finishDrag() }

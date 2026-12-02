@@ -25,7 +25,15 @@ swift build --package-path "$project_dir" --configuration release "$@"
 bin_dir=$(swift build --package-path "$project_dir" --configuration release "$@" --show-bin-path)
 
 staging=$(mktemp -d "$build_dir/bundle.XXXXXX")
-trap 'rm -rf -- "$staging"' EXIT
+publishing=false
+cleanup() {
+  if [ "$publishing" = true ]; then
+    printf '%s\n' "保留中断发布的暂存目录：$staging" >&2
+  else
+    rm -rf -- "$staging"
+  fi
+}
+trap cleanup EXIT
 app="$staging/$app_name"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin_dir/OrangeCat" "$app/Contents/MacOS/OrangeCat"
@@ -43,11 +51,8 @@ else
   /usr/bin/codesign --force --sign "$signing_identity" "$app"
   /usr/bin/codesign --verify --deep --strict "$app"
 fi
-if [ -e "$output" ]; then
-  mv "$output" "$staging/previous.app"
-fi
-if ! mv "$app" "$output"; then
-  if [ -e "$staging/previous.app" ]; then mv "$staging/previous.app" "$output"; fi
-  exit 1
-fi
+publishing=true
+/usr/bin/lockf -k "$build_dir/.publish.lock" swift -module-cache-path "$build_dir/swift-module-cache" \
+  "$root_dir/scripts/publish-macos-app.swift" "$app" "$output"
+publishing=false
 printf '%s\n' "$output"

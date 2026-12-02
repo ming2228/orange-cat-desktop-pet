@@ -7,6 +7,8 @@ struct SceneFrame {
     var leftArm: simd_float4x4
     var tailBend: SIMD4<Float>
     var mouthOpening: Float = 0
+    var sleepProgress: Float = 0
+    var closedEyes: UInt32 = 0
 }
 
 struct PressBubble {
@@ -39,21 +41,10 @@ final class PetMotion {
     private var lastEarPress: Float = -.infinity
 
     func update(input: InputFrame, dt: Float, mouseOnLeft: Bool, keyboardFacesScreen: Bool,
-                bubbles: Bool, scene: MeshAsset, keyboard: MeshAsset, camera: simd_float4x4, workstationScale: Float)
+                bubbles: Bool, scene: MeshAsset, keyboard: MeshAsset, camera: simd_float4x4, workstationScale: Float,
+                sleepProgress: Float = 0)
         -> (SceneFrame, [simd_float4x4], [simd_float4x4], [PressBubble]) {
-        age += dt
         let side: Float = mouseOnLeft ? 1 : -1
-        let mouseIndex = mouseOnLeft ? 1 : 0
-        let keyboardIndex = 1 - mouseIndex
-        let keys = Set(input.keys)
-        let buttons = input.buttons | input.clicks
-        if !input.presses.isEmpty || input.clicks != 0 {
-            if age - lastTailPress >= 0.36 { lastTailPress = age }
-            if age - lastEarPress >= 0.33 { lastEarPress = age }
-        }
-        updateMouse(input: input, dt: dt)
-        let x = mouseOffset.x * (mouseOnLeft ? -1 : 1)
-        let z = mouseOffset.y
         var desk = scene.local
         var board = keyboard.local
         var pressBubbles: [PressBubble] = []
@@ -66,6 +57,32 @@ final class PetMotion {
             translation: SIMD3(-side * boardShift, 0.42, 1.00)
         )
         board[boardIndex] = workstation * board[boardIndex]
+        let padIndex = scene.slots["mouse pad"]!
+        let mousePart = scene.slots["mouse"]!
+        desk[padIndex].position = SIMD3(1.42 * side, 0.42, 1.02)
+        desk[padIndex] = workstation * desk[padIndex]
+        desk[scene.slots["desk"]!] = workstation * desk[scene.slots["desk"]!]
+        if let shadow = scene.slots["shadow workstation"] {
+            desk[shadow] = workstation * desk[shadow]
+        }
+        if sleepProgress == 1 {
+            modelTargets = (nil, nil)
+            let pose = sleepingPose(scene: scene, camera: camera, desk: &desk)
+            return (pose, scene.worldMatrices(from: desk), keyboard.worldMatrices(from: board), [])
+        }
+
+        age += dt
+        let mouseIndex = mouseOnLeft ? 1 : 0
+        let keyboardIndex = 1 - mouseIndex
+        let keys = Set(input.keys).union(input.presses)
+        let buttons = input.buttons | input.clicks
+        if !input.presses.isEmpty || input.clicks != 0 {
+            if age - lastTailPress >= 0.36 { lastTailPress = age }
+            if age - lastEarPress >= 0.33 { lastEarPress = age }
+        }
+        updateMouse(input: input, dt: dt)
+        let x = mouseOffset.x * (mouseOnLeft ? -1 : 1)
+        let z = mouseOffset.y
         for index in board.indices where keyboard.manifest.parts[index].bubble != nil {
             let code = keyboard.manifest.parts[index].name
             let depth = damp(keyDepth[code] ?? 0, towards: keys.contains(code) ? 0.054 : 0, rate: 35, dt: dt)
@@ -80,20 +97,12 @@ final class PetMotion {
             pressBubbles.append(PressBubble(label: label, point: point))
         }
         var reaches = pawPositions
-        let typing = input.keys.last
+        let typing = input.presses.last(where: { keyboard.slots[$0] != nil }) ?? input.keys.last
         let keyIndex = typing.flatMap { keyboard.slots[$0] }
         reaches[keyboardIndex] = keyIndex.map {
             board[boardIndex].transform(board[$0].position) + SIMD3(0, 0.16 * workstationScale, 0)
         } ?? SIMD3(-side * 0.56, 0.70, 0.16)
 
-        let padIndex = scene.slots["mouse pad"]!
-        let mousePart = scene.slots["mouse"]!
-        desk[padIndex].position = SIMD3(1.42 * side, 0.42, 1.02)
-        desk[padIndex] = workstation * desk[padIndex]
-        desk[scene.slots["desk"]!] = workstation * desk[scene.slots["desk"]!]
-        if let shadow = scene.slots["shadow workstation"] {
-            desk[shadow] = workstation * desk[shadow]
-        }
         desk[mousePart].position = SIMD3(x, 0, z)
         let mouseWorld = desk[padIndex] * desk[mousePart]
         var contact = scene.manifest.mouseContact!
@@ -137,20 +146,29 @@ final class PetMotion {
         leanSide = damp(leanSide, towards: across, rate: 9, dt: dt)
         var bodyPosition = scene.local[bodyIndex].position
         bodyPosition.x += 0.23 * leanSide
-        let body = simd_float4x4(rotationX: 0.17 * lean, z: -0.13 * leanSide, translation: bodyPosition)
+        let lowerBody = smoothstep(sleepProgress, from: 0.06, to: 0.91)
+        bodyPosition += (scene.local[bodyIndex].position - bodyPosition) * lowerBody
+        let body = simd_float4x4(rotationX: interpolate(0.17 * lean, 0.23, lowerBody),
+            z: -0.13 * leanSide * (1 - lowerBody), translation: bodyPosition,
+            scale: SIMD3(1, 1, 1) + SIMD3(0.02, -0.26, 0.05) * lowerBody)
         desk[bodyIndex] = body
         headTurn = damp(headTurn, towards: x * 0.27, rate: 15, dt: dt)
         headPitch = damp(headPitch, towards: 0.06 * stretch, rate: 18, dt: dt)
         headRoll = damp(headRoll, towards: -0.10 * across, rate: 18, dt: dt)
         var headPosition = scene.local[headIndex].position
         headPosition.y += sin(age * 2) * 0.026
+        let lowerHead = smoothstep(sleepProgress, from: 0.14, to: 0.98)
+        headPosition += (SIMD3(0.04, 1.76, 0.02) - headPosition) * lowerHead
         desk[headIndex] = simd_float4x4(
-            rotationX: headPitch, y: headTurn, z: headRoll,
+            rotationX: interpolate(headPitch, 0.06, lowerHead), y: interpolate(headTurn, 0.05, lowerHead),
+            z: interpolate(headRoll, -0.17, lowerHead),
             translation: headPosition, scale: SIMD3(0.82, 0.87, 0.86)
         )
 
         let flick = twitch(age - lastTailPress, duration: 0.36)
         let blink = max(0, 1 - abs(age.truncatingRemainder(dividingBy: 4.6) - 4.30) / 0.115)
+        let closeEyes = smoothstep(sleepProgress, from: 0.35, to: 0.83)
+        let earMotion = 1 - smoothstep(sleepProgress, from: 0.18, to: 0.9)
         for (index, name) in ["right ear", "left ear"].enumerated() {
             let sign: Float = index == 0 ? -1 : 1
             let offset: Float = index == 0 ? 0.8 : 3.9
@@ -162,41 +180,79 @@ final class PetMotion {
             earTurns[index] = damp(earTurns[index], towards: turn, rate: 9, dt: dt)
             let earIndex = scene.slots[name]!
             desk[earIndex] = simd_float4x4(
-                rotationX: 0.025 * sway + 0.13 * twitchAfterPress - 0.16 * idle,
-                y: sign * 0.17 + earTurns[index] + sign * 0.075 * idle,
-                z: -sign * 0.24 + 0.018 * sway + sign * (0.075 * twitchAfterPress - 0.13 * idle),
+                rotationX: (0.025 * sway + 0.13 * twitchAfterPress - 0.16 * idle) * earMotion,
+                y: sign * 0.17 + (earTurns[index] + sign * 0.075 * idle) * earMotion,
+                z: -sign * 0.24 + (0.018 * sway + sign * (0.075 * twitchAfterPress - 0.13 * idle)) * earMotion,
                 translation: scene.local[earIndex].position, scale: SIMD3(sign, 0.88, 1)
             )
-            desk[scene.slots["eye\(index)"]!].columns.1 *= 1 - 0.91 * blink
+            let eye = scene.slots["eye\(index)"]!
+            desk[eye].columns.1 *= 1 - min(0.96, max(0.91 * blink, closeEyes))
+            if closeEyes >= 0.96 { desk[eye].position.x += 100 }
         }
         activity = damp(activity, towards: mouseActive || !keys.isEmpty ? 1 : 0, rate: 5, dt: dt)
         tailPhase += (1.70 + activity * 1.35) * dt
         let pointerLean = mouseActive ? clamp(x / 0.5, 1) * 0.10 : 0
         tailLean = damp(tailLean, towards: pointerLean, rate: 8, dt: dt)
+        let settleTail = smoothstep(sleepProgress, from: 0.24, to: 0.97)
         desk[tailIndex] = simd_float4x4(
-            rotationX: 0, y: sin(tailPhase) * (0.14 + 0.08 * activity) - tailLean,
+            rotationX: 0.02 * settleTail,
+            y: interpolate(sin(tailPhase) * (0.14 + 0.08 * activity) - tailLean, -0.13, settleTail),
+            z: -0.58 * settleTail,
             translation: scene.local[tailIndex].position
         )
         let swing = sin(tailPhase - 0.6) * (0.46 + 0.17 * activity) + 0.34 * flick
         let curl = sin(tailPhase * 0.73 + 0.78) * 0.32 + 0.78 * flick
-        let tailBend = SIMD4(swing, curl, Float(scene.manifest.tailVertexStart!), Float(scene.manifest.tailVertexCount!))
+        let tailBend = SIMD4(interpolate(swing, 0.22, settleTail), interpolate(curl, 0.72, settleTail),
+            Float(scene.manifest.tailVertexStart!), Float(scene.manifest.tailVertexCount!))
         let inverseBody = simd_inverse(body)
+        let foldPaws = smoothstep(sleepProgress, from: 0, to: 0.78)
         var arms: [simd_float4x4] = []
         for index in 0..<2 {
             let rate: Float = index == mouseIndex ? 45 : 31
             pawPositions[index] += (reaches[index] - pawPositions[index]) * (1 - exp(-rate * dt))
-            let paw = inverseBody.transform(pawPositions[index])
+            let side: Float = index == 0 ? -1 : 1
+            let restingPaw = SIMD3<Float>(side * 0.30, 0.57, 0.57)
+            let paw = inverseBody.transform(pawPositions[index] + (restingPaw - pawPositions[index]) * foldPaws)
             let direction = paw - shoulders[index]
             desk[scene.slots["paw\(index)"]!] = simd_float4x4(
-                rotationX: 0, y: clamp(atan2(direction.x, max(0.30, direction.z)) * 0.30, 0.34),
+                rotationX: 0, y: interpolate(clamp(atan2(direction.x, max(0.30, direction.z)) * 0.30, 0.34),
+                    -side * 0.30, foldPaws),
                 translation: paw
             )
-            arms.append(armCurve(from: shoulders[index], to: paw, outward: index == 0 ? -1 : 1))
+            arms.append(armCurve(from: shoulders[index], to: paw, outward: side))
         }
         return (
-            SceneFrame(camera: camera, rightArm: arms[0], leftArm: arms[1], tailBend: tailBend),
+            SceneFrame(camera: camera, rightArm: arms[0], leftArm: arms[1], tailBend: tailBend,
+                sleepProgress: sleepProgress, closedEyes: closeEyes >= 0.96 ? 1 : 0),
             scene.worldMatrices(from: desk), keyboard.worldMatrices(from: board), pressBubbles
         )
+    }
+
+    private func sleepingPose(scene: MeshAsset, camera: simd_float4x4, desk: inout [simd_float4x4]) -> SceneFrame {
+        let bodyIndex = scene.slots["body"]!
+        let body = simd_float4x4(rotationX: 0.23, translation: scene.local[bodyIndex].position,
+            scale: SIMD3(1.02, 0.74, 1.05))
+        desk[bodyIndex] = body
+        desk[scene.slots["head"]!] = simd_float4x4(rotationX: 0.06, y: 0.05, z: -0.17,
+            translation: SIMD3(0.04, 1.76, 0.02), scale: SIMD3(0.82, 0.87, 0.86))
+        let tail = scene.slots["tail"]!
+        desk[tail] = simd_float4x4(rotationX: 0.02, y: -0.13, z: -0.58, translation: scene.local[tail].position)
+        let inverseBody = simd_inverse(body)
+        var arms: [simd_float4x4] = []
+        for index in 0..<2 {
+            let side: Float = index == 0 ? -1 : 1
+            desk[scene.slots["eye\(index)"]!].position.x += 100
+            let paw = inverseBody.transform(SIMD3(side * 0.30, 0.57, 0.57))
+            desk[scene.slots["paw\(index)"]!] = simd_float4x4(y: -side * 0.30, translation: paw)
+            arms.append(armCurve(from: scene.manifest.shoulders![index], to: paw, outward: side))
+        }
+        let tailBend = SIMD4<Float>(0.22, 0.72, Float(scene.manifest.tailVertexStart!), Float(scene.manifest.tailVertexCount!))
+        return SceneFrame(camera: camera, rightArm: arms[0], leftArm: arms[1], tailBend: tailBend,
+            sleepProgress: 1, closedEyes: 1)
+    }
+
+    private func interpolate(_ from: Float, _ to: Float, _ amount: Float) -> Float {
+        from + (to - from) * amount
     }
 
     private func updateMouse(input: InputFrame, dt: Float) {

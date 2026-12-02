@@ -7,6 +7,7 @@ final class PetView: NSView {
     private let controls = NSStackView()
     private let bubbles = PressBubbles()
     private let musicNotes = MusicNotes()
+    private let sleepIcon = SleepIcon()
     private let handle = DragHandle(labelWithString: "")
     private let finish = NSButton()
     var onFinishDrag: (() -> Void)?
@@ -21,6 +22,8 @@ final class PetView: NSView {
         addSubview(viewport)
         musicNotes.layer.zPosition = 0.5
         layer?.addSublayer(musicNotes.layer)
+        sleepIcon.layer.zPosition = 0.5
+        layer?.addSublayer(sleepIcon.layer)
         bubbles.layer.zPosition = 1
         layer?.addSublayer(bubbles.layer)
         setAccessibilityRole(.group)
@@ -88,7 +91,12 @@ final class PetView: NSView {
 
     func clearBubbles() { bubbles.clear() }
     func clearMusicNotes() { musicNotes.clear() }
+    func clearSleepIcon() { sleepIcon.clear() }
     func musicNotesDue(at time: TimeInterval) -> Bool { musicNotes.isDue(at: time) }
+
+    func updateSleepIcon(from anchor: CGPoint?, at time: TimeInterval) {
+        sleepIcon.update(from: anchor, at: time, in: bounds)
+    }
 
     func addMusicNotes(from anchors: [CGPoint], at time: TimeInterval) {
         musicNotes.emit(from: anchors, at: time, scale: window?.backingScaleFactor ?? 2)
