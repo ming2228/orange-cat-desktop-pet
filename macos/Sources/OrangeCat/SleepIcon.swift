@@ -59,39 +59,8 @@ final class SleepIcon {
     }
 
     private static let artwork: CGImage? = {
-        let pixels = 96
-        guard let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
-            bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-
-        context.translateBy(x: 48, y: 48)
-        context.scaleBy(x: 4, y: 4)
-        context.rotate(by: .pi / 15)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-
-        let shape = CGMutablePath()
-        shape.move(to: CGPoint(x: -5.4, y: 5))
-        shape.addLine(to: CGPoint(x: 5, y: 5))
-        shape.addQuadCurve(to: CGPoint(x: 5.25, y: 3.95), control: CGPoint(x: 6.2, y: 5))
-        shape.addLine(to: CGPoint(x: -5.6, y: -4.15))
-        shape.addQuadCurve(to: CGPoint(x: -5.15, y: -5.2), control: CGPoint(x: -6.8, y: -5.2))
-        shape.addLine(to: CGPoint(x: 5.55, y: -5.2))
-
-        context.setStrokeColor(red: 1, green: 0.96, blue: 0.91, alpha: 1)
-        context.setLineWidth(7.1)
-        context.addPath(shape)
-        context.strokePath()
-        context.setStrokeColor(red: 0.62, green: 0.46, blue: 0.79, alpha: 1)
-        context.setLineWidth(4.8)
-        context.addPath(shape)
-        context.strokePath()
-
-        context.setStrokeColor(red: 0.88, green: 0.77, blue: 0.97, alpha: 0.86)
-        context.setLineWidth(1.05)
-        context.move(to: CGPoint(x: -5.5, y: 6.25))
-        context.addLine(to: CGPoint(x: 0.75, y: 6.25))
-        context.strokePath()
-        return context.makeImage()
+        guard let url = Bundle.main.url(forResource: "sleep-z", withExtension: "png", subdirectory: "ui"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }()
 }

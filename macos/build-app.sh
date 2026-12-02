@@ -42,6 +42,7 @@ cp "$project_dir/Pet.metal" "$app/Contents/Resources/"
 cp "$root_dir/assets/CatKeyboard.icns" "$app/Contents/Resources/"
 cp -R "$project_dir"/Localizations/*.lproj "$app/Contents/Resources/"
 cp -R "$root_dir/assets/orange-cat" "$app/Contents/Resources/"
+cp -R "$root_dir/assets/ui" "$app/Contents/Resources/"
 cp "$root_dir/assets/three-LICENSE.txt" "$app/Contents/Resources/"
 "$bundler" "$root_dir/scripts/native-model-rig.mjs" \
   --bundle --platform=neutral --format=iife --minify --log-level=warning \
