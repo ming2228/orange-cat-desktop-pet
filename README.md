@@ -4,13 +4,14 @@
 
 | 目录 | 用途和内容 |
 | --- | --- |
-| `assets/` | 共享静态资源。`orange-cat/` 存放内置橘猫、桌面、键盘、鼠标和皮肤贴图，`yellow-dog/` 存放内置小黄狗模型和组件。macOS 打包时复制到 App 的 `Contents/Resources/`。 |
+| `assets/` | 共享静态资源。`orange-cat/` 存放内置橘猫、桌面、键盘、鼠标和皮肤贴图，`ui/` 存放界面与动画图像，`yellow-dog/` 存放 macOS 内置小黄狗的模型和组件。各平台在打包时复制所需资源。 |
 | `docs/` | 项目使用和开发文档，包括外部模型包格式、制作方法和导入步骤。 |
 | `examples/` | 可直接导入的示例模型。奶油兔示例包含 `model.json` 和 `pet.glb`。 |
 | `macos/` | macOS 原生应用源码和构建配置，包括 Swift/AppKit 界面、Metal 渲染、三语文案和打包入口。 |
 | `scripts/` | 导出内置资源、生成小黄狗和示例模型、打包模型导入模块，以及签名所用的脚本。 |
 | `src/` | 定义内置猫咪、键盘和鼠标形状的源码，以及外部模型包的校验和骨骼动作逻辑。内置资源由导出脚本生成到 `assets/`。 |
 | `test/` | 通过 `npm test` 运行的自动化测试，覆盖模型导入、键盘布局、键位标签和模型几何。 |
+| [`windows/`](windows/README.md) | Windows 原生应用源码和构建配置，包括 C++/Win32 托盘与窗口、Direct3D 渲染、着色器、本地化资源，以及 PowerShell 和 CMake 构建入口。 |
 
 ## macOS 原生版
 
