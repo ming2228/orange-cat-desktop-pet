@@ -33,6 +33,16 @@ int main(int argc, char **argv) {
         expect(parsePetWidth(L"  +440 \r\n") == 440, "Trimmed integer input");
         for (auto input : {L"159", L"1201", L"", L"1.5", L"200px", L"1e3", L"9999999999999999"})
             expect(!parsePetWidth(input), "Reject invalid size without changing preference");
+        const DialogScreen primaryScreen{{0, 0, 1920, 1080}, {0, 0, 1920, 1040}};
+        auto pickerBounds = primaryScreen.centeredBounds({500, 540});
+        const RECT pickerExpected{710, 270, 1210, 810};
+        expect(EqualRect(&pickerBounds, &pickerExpected), "Picker sits at the screen center");
+        const DialogScreen secondaryScreen{{-1920, -120, 0, 960}, {-1880, -120, 0, 960}};
+        auto dialogBounds = secondaryScreen.centeredBounds({430, 180});
+        const RECT dialogExpected{-1175, 330, -745, 510};
+        expect(EqualRect(&dialogBounds, &dialogExpected), "Size dialog centers on a negative-coordinate display");
+        auto oversize = primaryScreen.centeredBounds({3000, 2000});
+        expect(EqualRect(&oversize, &primaryScreen.workArea), "Oversized dialogs fit the work area");
         auto bubble = animateBubble({50, 60}, {30, 23}, .620 * .15);
         expect(std::abs(bubble.alpha - 1) < .0001f && std::abs(bubble.scale - 1) < .0001f &&
                    std::abs(bubble.anchor.y - (60 + 23 * .4f)) < .001f,
@@ -70,6 +80,20 @@ int main(int argc, char **argv) {
         expect(keyCode(75, 0, VK_LEFT) == "Numpad4", "Numpad physical key");
         expect(keyCode(75, RI_KEY_E0, VK_LEFT) == "ArrowLeft", "Arrow physical key");
         expect(keyCode(29, RI_KEY_E0, VK_CONTROL) == "ControlRight", "Right control");
+        RawKeyboardState rawKeys;
+        HANDLE firstKeyboard = reinterpret_cast<HANDLE>(1), secondKeyboard = reinterpret_cast<HANDLE>(2);
+        const auto capsLock = keyCode(58, 0, VK_CAPITAL);
+        expect(capsLock == "CapsLock" && rawKeys.press(firstKeyboard, capsLock), "Caps Lock make reports a press");
+        expect(!rawKeys.press(firstKeyboard, capsLock) && rawKeys.contains(capsLock),
+               "Caps Lock repeats preserve the hold");
+        expect(!rawKeys.press(secondKeyboard, capsLock) && !rawKeys.release(firstKeyboard, capsLock) &&
+                   rawKeys.contains(capsLock),
+               "A second keyboard holds Caps Lock after the first releases it");
+        rawKeys.removeDevice(secondKeyboard);
+        expect(!rawKeys.contains(capsLock), "Unplugging the last keyboard holding Caps Lock releases it");
+        expect(rawKeys.press(firstKeyboard, capsLock) && rawKeys.release(firstKeyboard, capsLock) &&
+                   !rawKeys.contains(capsLock),
+               "Caps Lock follows physical make and break on both toggle states");
         RECT screen{0, 0, 1920, 1080}, work{0, 0, 1920, 1040};
         expect(isFullScreenBounds(screen, screen, work), "Fullscreen recognized");
         expect(!isFullScreenBounds(work, screen, work), "Maximized window is not fullscreen");
@@ -230,6 +254,42 @@ int main(int argc, char **argv) {
             for (float v : m.v)
                 finite = finite && std::isfinite(v);
         expect(finite, "Finite external joint transforms");
+        ExternalPet dog(assets.parent_path() / "yellow-dog");
+        expect(dog.armCurves().has_value() && !pet.armCurves(), "Only authored models use curve-driven forelimbs");
+        expect(std::count_if(dog.primitives.begin(), dog.primitives.end(), [](const auto &primitive) {
+                   return primitive.curveArm != CurveArm::none;
+               }) == 2,
+               "Yellow Dog defines both curve-driven forelimbs");
+        expect(std::any_of(dog.primitives.begin(), dog.primitives.end(), [](const auto &primitive) {
+                   return primitive.surface.flags & Surface::preservesColor;
+               }),
+               "Yellow Dog imports authored color preservation");
+        expect(dog.components.empty() && !dog.observesMusic() && !dog.musicNotePositions(),
+               "Yellow Dog accessories start hidden");
+        dog.toggleComponent("helmet");
+        expect(!dog.observesMusic(), "Helmet does not enable music monitoring");
+        dog.toggleComponent("headphones");
+        auto anchors = dog.musicNotePositions();
+        expect(dog.components.size() == 2 && dog.observesMusic() && anchors &&
+                   length((*anchors)[0] - (*anchors)[1]) > .1f, "Headphones provide two independent note anchors");
+        auto checkPaws = [&](const Pose &pose, float sleepProgress) {
+            const std::array paws{pose.body[scene.slot("paw0")], pose.body[scene.slot("paw1")]};
+            dog.update(pose.rightTarget, pose.leftTarget, 1.f / 30, sleepProgress, false, &paws);
+            for (int i = 0; i < 2; i++) {
+                const auto &curve = (*dog.armCurves())[i];
+                const V3 shoulder{curve.v[0], curve.v[1], curve.v[2]};
+                const auto expected = armCurve(shoulder, paws[i].position(), i == 0 ? -1.f : 1.f);
+                expect(length(curve.position() - expected.position()) < .0001f,
+                       "Yellow Dog forelimb runs into the animated paw");
+            }
+        };
+        checkPaws(active, 0);
+        checkPaws(sleep, 1);
+        auto sleepingAnchors = dog.musicNotePositions();
+        expect(sleepingAnchors && length((*anchors)[0] - (*sleepingAnchors)[0]) > .05f,
+               "Note anchors follow the animated head");
+        dog.toggleComponent("headphones");
+        expect(!dog.observesMusic() && !dog.musicNotePositions(), "Hiding the headphones clears note anchors");
         M4 rotated = Q::axis({0, 1, 0}, .4f).matrix({1, 2, 3}, {2, 2, 2});
         expect(length(Q::fromMatrix(rotated).act({1, 0, 0}) - Q::axis({0, 1, 0}, .4f).act({1, 0, 0})) < 1e-5f,
                "Quaternion matrix round trip");

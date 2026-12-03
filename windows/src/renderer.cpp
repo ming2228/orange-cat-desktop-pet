@@ -332,7 +332,12 @@ std::pair<float, float> Renderer::project(V3 p, const M4 &c) const {
 void Renderer::draw(Pose &pose, int components, const std::vector<Overlay> &overlays, bool present) {
     pose.frame.camera = camera(float(width) / height);
     pose.frame.skin = skin ? 1 : 0;
-    updateBuffer(frameBuffer.Get(), &pose.frame, sizeof(Frame));
+    Frame frame = pose.frame;
+    if (external && external->armCurves()) {
+        frame.rightArm = (*external->armCurves())[0];
+        frame.leftArm = (*external->armCurves())[1];
+    }
+    updateBuffer(frameBuffer.Get(), &frame, sizeof(frame));
     float clear[4] = {};
     auto output = samples > 1 ? msaaView.Get() : rtv.Get();
     context->ClearRenderTargetView(output, clear);

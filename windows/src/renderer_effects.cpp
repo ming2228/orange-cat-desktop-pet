@@ -161,4 +161,44 @@ std::vector<Overlay> Renderer::sleepOverlays(SleepIcons &icons, const Pose &pose
     }
     return overlays;
 }
+std::vector<Overlay> Renderer::musicNoteOverlays(MusicNotes &notes, const Pose &pose, int components,
+                                                bool playing, double time, float scale) const {
+    std::optional<std::array<V3, 2>> positions;
+    if (pose.frame.sleep == 0) {
+        if (external)
+            positions = external->musicNotePositions();
+        else if (components) {
+            const auto &anchors = scene.manifest.at("musicNoteAnchors");
+            const auto &headphones = pose.body[scene.slot("headphones")];
+            positions = std::array{headphones.point(vector3(anchors[0])), headphones.point(vector3(anchors[1]))};
+        }
+    }
+    if (!positions) {
+        notes.clear();
+        return {};
+    }
+    const auto projection = camera(float(width) / height);
+    std::vector<V2> anchors;
+    for (const auto &position : *positions) {
+        auto [x, y] = project(position, projection);
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            notes.clear();
+            return {};
+        }
+        anchors.push_back({x / scale, (height - y) / scale});
+    }
+    if (external && anchors[0].x > anchors[1].x)
+        std::swap(anchors[0], anchors[1]);
+    const wchar_t *symbols[] = {L"♪", L"♫", L"♩", L"♫"};
+    std::vector<Overlay> overlays;
+    for (const auto &note : notes.update(anchors, playing, time, width / scale, height / scale)) {
+        Overlay overlay{symbols[note.symbol], note.center.x * scale, height - note.center.y * scale,
+                        note.alpha, note.scale * scale, false};
+        overlay.artwork = OverlayArtwork::MusicNote;
+        overlay.extent = note.extent;
+        overlay.symbol = note.symbol;
+        overlays.push_back(overlay);
+    }
+    return overlays;
+}
 } // namespace cat

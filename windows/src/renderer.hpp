@@ -88,11 +88,14 @@ class Renderer {
     void selectSkin(const std::string &);
     void selectModel(const fs::path &folder);
     void clearModel();
+    void updateModel(const Pose &, float dt, float sleep, bool music);
     void draw(Pose &, int components, const std::vector<Overlay> &, bool present = true);
     void snapshot(const fs::path &);
     void setOpacity(float);
     V2 bubbleSize(const std::wstring &, float maxWidth) const;
     std::vector<Overlay> sleepOverlays(SleepIcons &, const Pose &, double time, float displayScale = 1) const;
+    std::vector<Overlay> musicNoteOverlays(MusicNotes &, const Pose &, int components, bool playing,
+                                          double time, float displayScale = 1) const;
     std::pair<float, float> project(V3, const M4 &) const;
 };
 } // namespace cat

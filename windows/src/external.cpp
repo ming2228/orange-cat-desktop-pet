@@ -26,6 +26,9 @@ static cgltf_accessor *attribute(const cgltf_attribute *a, size_t n, cgltf_attri
             return a[i].data;
     return nullptr;
 }
+static json extras(const cgltf_extras &source) {
+    return source.data ? json::parse(source.data) : json::object();
+}
 ExternalPet::ExternalPet(const fs::path &folder) {
     manifest = readJson(folder / "model.json", 64 * 1024);
     require(manifest.at("schemaVersion") == 1, "Unsupported model schema");
@@ -163,16 +166,27 @@ ExternalPet::ExternalPet(const fs::path &folder) {
         textures.push_back(map);
     }
     size_t vertexTotal = 0, indexTotal = 0, morphBytes = 0;
+    std::set<CurveArm> curveArms;
     for (int ni : order) {
         auto &n = data->nodes[ni];
         if (!n.mesh)
             continue;
+        auto nodeExtras = extras(n.extras);
+        auto curveArm = CurveArm::none;
+        if (nodeExtras.contains("catKeyboardCurveArm")) {
+            const auto &side = nodeExtras.at("catKeyboardCurveArm");
+            require(side == "right" || side == "left", "Invalid curve-driven forelimb side");
+            curveArm = side == "right" ? CurveArm::right : CurveArm::left;
+            require(n.skin && n.mesh->primitives_count == 1 && curveArms.insert(curveArm).second,
+                    "Each curve-driven forelimb needs one skinned primitive");
+        }
         for (size_t p = 0; p < n.mesh->primitives_count; p++) {
             auto &primitive = n.mesh->primitives[p];
             require(primitive.type == cgltf_primitive_type_triangles && !primitive.has_draco_mesh_compression,
                     "Only uncompressed triangle meshes are supported");
             ExternalPrimitive mesh;
             mesh.node = ni;
+            mesh.curveArm = curveArm;
             auto positions =
                 attribute(primitive.attributes, primitive.attributes_count, cgltf_attribute_type_position);
             require(positions && positions->count > 0 && positions->count <= 1000000,
@@ -238,6 +252,10 @@ ExternalPet::ExternalPet(const fs::path &folder) {
                 mesh.doubleSided = m->double_sided;
                 mesh.surface.flags = (m->unlit ? 1 : 0) | (m->alpha_mode == cgltf_alpha_mode_blend ? 2 : 0) |
                                      4 | (m->double_sided ? 8 : 0);
+                auto materialExtras = extras(m->extras);
+                if (materialExtras.contains("catKeyboardPreserveColor") &&
+                    materialExtras.at("catKeyboardPreserveColor") == true)
+                    mesh.surface.flags |= Surface::preservesColor;
                 mesh.surface.alphaTest = m->alpha_mode == cgltf_alpha_mode_mask ? m->alpha_cutoff : 0;
                 mesh.surface.emissive = {m->emissive_factor[0], m->emissive_factor[1], m->emissive_factor[2]};
                 if (m->has_emissive_strength)
@@ -274,6 +292,15 @@ ExternalPet::ExternalPet(const fs::path &folder) {
                             uv[k][v * 2 + 1] = std::sin(r) * x + std::cos(r) * y + view->transform.offset[1];
                         }
                 }
+            if (curveArm != CurveArm::none) {
+                require(!mesh.surface.textures && !(mesh.surface.flags & 2) && !primitive.targets_count,
+                        "Curve-driven forelimbs cannot use textures, blending or morph targets");
+                uv[0] = floats(attribute(primitive.attributes, primitive.attributes_count,
+                                         cgltf_attribute_type_texcoord));
+                require(uv[0].size() == count * 2 && std::all_of(uv[0].begin(), uv[0].end(),
+                            [](float value) { return value >= 0 && value <= 1; }),
+                        "Curve-driven forelimbs need UV coordinates between zero and one");
+            }
             mesh.matrixOffset = int(palette.size());
             if (n.skin) {
                 require(n.skin->joints_count > 0 && n.skin->joints_count <= 8192, "Too many skeleton joints");
@@ -427,11 +454,16 @@ ExternalPet::ExternalPet(const fs::path &folder) {
     };
     validateClip(idle, fixedControls);
     validateClip(sleepClip, fixedSeat);
+    require(curveArms.empty() || curveArms.size() == std::size(arms),
+            "Curve-driven forelimbs must include both sides");
+    if (!curveArms.empty())
+        curveMatrices.emplace();
     auto appearance = manifest.value("appearance", json::object());
     require(appearance.value("skins", json::array()).size() <= 64 &&
                 appearance.value("components", json::array()).size() <= 64,
             "Too many appearance options");
     std::set<std::string> componentIDs;
+    size_t noteBindings = 0;
     if (appearance.contains("components"))
         for (auto &component : appearance["components"]) {
             std::string id = component.at("id");
@@ -444,6 +476,20 @@ ExternalPet::ExternalPet(const fs::path &folder) {
             for (auto &node : component.at("nodes")) {
                 require(names.count(node.get<std::string>()), "Component node not found");
                 binding.roots.push_back(names.at(node.get<std::string>()));
+            }
+            if (component.contains("musicNoteAnchors")) {
+                const auto &anchors = component.at("musicNoteAnchors");
+                require(++noteBindings <= 32 && anchors.is_array() && anchors.size() == 2,
+                        "Music note anchors need two nodes");
+                std::array<int, 2> indices{nodeIndex(anchors[0]), nodeIndex(anchors[1])};
+                require(indices[0] != indices[1], "Music note anchors must be distinct");
+                for (int index : indices) {
+                    bool inside = false;
+                    for (int node = index; node >= 0 && !inside; node = base[node].parent)
+                        inside = std::find(binding.roots.begin(), binding.roots.end(), node) != binding.roots.end();
+                    require(inside, "Music note anchors must belong to their component");
+                }
+                binding.noteAnchors = indices;
             }
             componentBindings.push_back(std::move(binding));
             if (component.value("defaultVisible", false))
@@ -461,6 +507,9 @@ ExternalPet::ExternalPet(const fs::path &folder) {
                 int texture = map.at("texture");
                 require(texture >= 0 && size_t(texture) < textures.size(), "Skin texture does not exist");
                 std::string material = map.at("material");
+                require(std::none_of(primitives.begin(), primitives.end(), [&](const auto &primitive) {
+                            return primitive.curveArm != CurveArm::none && primitive.material == material;
+                        }), "Curve-driven forelimbs cannot use alternate textures");
                 int found = 0;
                 for (size_t i = 0; i < data->materials_count; i++)
                     if (data->materials[i].name && material == data->materials[i].name)
@@ -580,7 +629,25 @@ void ExternalPet::solveArm(int index, std::optional<V3> target, float dt) {
     nodes[wrist].rotation = Q::fromMatrix(world[elbow]).conjugate() * orientation;
     rebuild();
 }
-void ExternalPet::update(std::optional<V3> right, std::optional<V3> left, float dt, float sleep, bool music) {
+void ExternalPet::updateCurveArms(const std::array<M4, 2> *paws) {
+    if (paws) {
+        for (int side = 0; side < 2; side++) {
+            auto &wrist = nodes[arms[side].nodes[2]];
+            const auto parent = root * world[wrist.parent];
+            const auto &paw = (*paws)[side];
+            wrist.position = inverse(parent).point(paw.position());
+            wrist.rotation = Q::fromMatrix(parent).conjugate() * Q::fromMatrix(paw);
+        }
+        rebuild();
+    }
+    for (int side = 0; side < 2; side++) {
+        const auto &arm = arms[side];
+        (*curveMatrices)[side] = armCurve(root.point(world[arm.nodes[0]].position()),
+                                        root.point(world[arm.nodes[2]].position()), side == 0 ? -1.f : 1.f);
+    }
+}
+void ExternalPet::update(std::optional<V3> right, std::optional<V3> left, float dt, float sleep, bool music,
+                         const std::array<M4, 2> *paws) {
     age += sleep == 1 ? 0 : dt;
     nodes = base;
     if (idle >= 0)
@@ -613,7 +680,9 @@ void ExternalPet::update(std::optional<V3> right, std::optional<V3> left, float 
             }
         }
     rebuild();
-    if (sleep == 0) {
+    if (curveMatrices)
+        updateCurveArms(paws);
+    else if (sleep == 0) {
         solveArm(0, right, dt);
         solveArm(1, left, dt);
     }
@@ -661,10 +730,25 @@ void ExternalPet::toggleComponent(const std::string &id) {
     }
 }
 bool ExternalPet::observesMusic() const {
+    if (visibleNoteAnchors())
+        return true;
     for (auto &t : triggers)
         if (t.kind == "musicPlaying" && componentVisible(t.component))
             return true;
     return false;
+}
+const std::array<int, 2> *ExternalPet::visibleNoteAnchors() const {
+    for (const auto &component : componentBindings)
+        if (component.noteAnchors && componentVisible(component.id) &&
+            visible((*component.noteAnchors)[0]) && visible((*component.noteAnchors)[1]))
+            return &*component.noteAnchors;
+    return nullptr;
+}
+std::optional<std::array<V3, 2>> ExternalPet::musicNotePositions() const {
+    if (auto anchors = visibleNoteAnchors())
+        return std::array{root.point(world[(*anchors)[0]].position()),
+                          root.point(world[(*anchors)[1]].position())};
+    return std::nullopt;
 }
 bool ExternalPet::hasPendingComponentAnimation() const {
     for (auto &t : triggers)

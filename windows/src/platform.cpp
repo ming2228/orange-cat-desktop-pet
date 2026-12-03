@@ -271,18 +271,43 @@ DesktopInput::DesktopInput() : protection(std::make_shared<Protection>()) {
 DesktopInput::~DesktopInput() {
     protection->stop = true;
 }
+bool RawKeyboardState::press(HANDLE device, const std::string &key) {
+    auto &devices = devicesByKey[key];
+    return devices.insert(device).second && devices.size() == 1;
+}
+bool RawKeyboardState::release(HANDLE device, const std::string &key) {
+    auto it = devicesByKey.find(key);
+    if (it == devicesByKey.end() || !it->second.erase(device) || !it->second.empty())
+        return false;
+    devicesByKey.erase(it);
+    return true;
+}
+void RawKeyboardState::removeDevice(HANDLE device) {
+    for (auto it = devicesByKey.begin(); it != devicesByKey.end();) {
+        it->second.erase(device);
+        if (it->second.empty())
+            it = devicesByKey.erase(it);
+        else
+            ++it;
+    }
+}
 void DesktopInput::enable(HWND window, bool value) {
     if (enabled == value)
         return;
     RAWINPUTDEVICE devices[] = {
         {1, 2, value ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE), value ? window : nullptr},
-        {1, 6, value ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE), value ? window : nullptr}};
+        {1, 6, value ? DWORD(RIDEV_INPUTSINK | RIDEV_DEVNOTIFY) : DWORD(RIDEV_REMOVE),
+         value ? window : nullptr}};
     if (!RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE)))
         throw std::runtime_error("Cannot register keyboard and mouse input");
     enabled = value;
     pending = {};
     held.clear();
     mouseMotion.clear();
+}
+void DesktopInput::removeDevice(HANDLE device) {
+    held.removeDevice(device);
+    std::erase_if(pending.keys, [&](const auto &key) { return !held.contains(key); });
 }
 uint8_t DesktopInput::accept(HRAWINPUT handle) {
     uint8_t activity = 0;
@@ -301,10 +326,9 @@ uint8_t DesktopInput::accept(HRAWINPUT handle) {
         if (code.empty())
             return 0;
         if (k.Flags & RI_KEY_BREAK) {
-            held.erase(code);
-            pending.keys.erase(std::remove(pending.keys.begin(), pending.keys.end(), code),
-                               pending.keys.end());
-        } else if (held.insert(code).second) {
+            if (held.release(raw.header.hDevice, code))
+                std::erase(pending.keys, code);
+        } else if (held.press(raw.header.hDevice, code)) {
             activity |= 1;
             pending.keys.push_back(code);
             if (pending.presses.size() < 64)
@@ -351,6 +375,32 @@ Input DesktopInput::read(bool pause, bool locked) {
     pending.clicks = 0;
     pending.dx = pending.dy = 0;
     return out;
+}
+RECT DialogScreen::centeredBounds(SIZE size) const {
+    LONG width = std::clamp(size.cx, 1L, workArea.right - workArea.left);
+    LONG height = std::clamp(size.cy, 1L, workArea.bottom - workArea.top);
+    LONG x = bounds.left + (bounds.right - bounds.left - width) / 2;
+    LONG y = bounds.top + (bounds.bottom - bounds.top - height) / 2;
+    x = std::clamp(x, workArea.left, workArea.right - width);
+    y = std::clamp(y, workArea.top, workArea.bottom - height);
+    return {x, y, x + width, y + height};
+}
+void DialogScreen::center(HWND window, SIZE size) const {
+    const auto bounds = centeredBounds(size);
+    SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                 bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+DialogScreen dialogScreen(HWND owner) {
+    POINT point{};
+    const auto monitor = GetCursorPos(&point) ? MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+                                             : MonitorFromWindow(owner, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info))
+        info.rcMonitor = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    if (IsRectEmpty(&info.rcWork))
+        info.rcWork = info.rcMonitor;
+    return {info.rcMonitor, info.rcWork};
 }
 std::vector<Monitor> monitors() {
     std::vector<Monitor> result;

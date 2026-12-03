@@ -10,6 +10,7 @@ struct ExternalVertex {
 };
 static_assert(sizeof(ExternalVertex) == 112);
 struct alignas(16) Surface {
+    static constexpr uint32_t preservesColor = 1 << 4;
     V3 emissive{};
     float roughness = 1;
     float metalness = 0, alphaTest = 0;
@@ -17,6 +18,7 @@ struct alignas(16) Surface {
     V2 normalScale{1, 1};
     float occlusion = 1, pad = 0;
 };
+enum class CurveArm : uint32_t { none, right, left };
 struct TextureMap {
     int image = -1, wrapS = 10497, wrapT = 10497, minFilter = 9987, magFilter = 9729;
 };
@@ -32,6 +34,7 @@ struct ExternalPrimitive {
     std::string material;
     V3 center;
     bool doubleSided = false;
+    CurveArm curveArm = CurveArm::none;
 };
 class ExternalPet {
     struct Node {
@@ -74,11 +77,14 @@ class ExternalPet {
     struct ComponentBinding {
         std::string id;
         std::vector<int> roots;
+        std::optional<std::array<int, 2>> noteAnchors;
     };
     std::vector<ComponentBinding> componentBindings;
     std::map<std::string, std::map<std::string, int>> skinBindings;
     bool componentVisible(const std::string &) const;
+    const std::array<int, 2> *visibleNoteAnchors() const;
     Arm arms[2];
+    std::optional<std::array<M4, 2>> curveMatrices;
     M4 root;
     int idle = -1, sleepClip = -1;
     float age = 0;
@@ -87,6 +93,7 @@ class ExternalPet {
     void apply(int, float);
     void solveArm(int, std::optional<V3>, float);
     void pointBone(int, int, V3);
+    void updateCurveArms(const std::array<M4, 2> *paws);
 
   public:
     std::string name, selectedSkin = "original";
@@ -99,10 +106,13 @@ class ExternalPet {
     std::set<std::string> components;
     float workstationScale = 1;
     explicit ExternalPet(const fs::path &folder);
-    void update(std::optional<V3> right, std::optional<V3> left, float dt, float sleep, bool music);
+    void update(std::optional<V3> right, std::optional<V3> left, float dt, float sleep, bool music,
+                const std::array<M4, 2> *paws = nullptr);
+    const auto &armCurves() const { return curveMatrices; }
     bool visible(int node) const;
     void toggleComponent(const std::string &);
     bool observesMusic() const;
+    std::optional<std::array<V3, 2>> musicNotePositions() const;
     bool hasPendingComponentAnimation() const;
     int skinTexture(const std::string &material) const;
     V3 contactPosition(bool left) const { return root.point(world[arms[left ? 1 : 0].nodes[3]].position()); }

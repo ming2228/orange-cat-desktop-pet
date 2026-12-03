@@ -1,10 +1,12 @@
 #include "size_dialog.hpp"
 #include "localization.hpp"
+#include "platform.hpp"
 #include <commctrl.h>
 namespace cat {
 struct SizeDialog {
     int width;
     std::string language;
+    DialogScreen screen;
     std::optional<int> result;
     bool invalid = false;
 };
@@ -33,6 +35,14 @@ static INT_PTR CALLBACK sizeDialog(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         SetWindowSubclass(GetDlgItem(w, 1002), editProcedure, 1, 0);
         SetDlgItemTextW(w, IDOK, t(L"应用").c_str());
         SetDlgItemTextW(w, IDCANCEL, t(L"取消").c_str());
+        RECT bounds{};
+        if (GetWindowRect(w, &bounds)) {
+            const auto initialDpi = GetDpiForWindow(w);
+            state->screen.center(w, {bounds.right - bounds.left, bounds.bottom - bounds.top});
+            // Windows can resize per-monitor dialogs when moving them to another display.
+            if (GetDpiForWindow(w) != initialDpi && GetWindowRect(w, &bounds))
+                state->screen.center(w, {bounds.right - bounds.left, bounds.bottom - bounds.top});
+        }
         SendDlgItemMessageW(w, 1002, EM_SETSEL, 0, -1);
         SetFocus(GetDlgItem(w, 1002));
         return FALSE;
@@ -62,8 +72,8 @@ static INT_PTR CALLBACK sizeDialog(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     return FALSE;
 }
-std::optional<int> showSizeDialog(HWND owner, int width, const std::string &language) {
-    SizeDialog state{width, language, {}};
+std::optional<int> showSizeDialog(HWND owner, int width, const std::string &language, const DialogScreen &screen) {
+    SizeDialog state{width, language, screen, {}};
     auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(102), owner, sizeDialog,
                                   reinterpret_cast<LPARAM>(&state));
     if (result == -1)

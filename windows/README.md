@@ -40,6 +40,7 @@ cmake --build windows/build-msvc --config Release
 - 睡眠 Z 与 macOS 共同读取 `assets/ui/sleep-z.png`，为从原路径、旋转、颜色和描边导出的 96×96 静态 PNG。每 1.05 秒发射一枚，两枚图标以 2.1 秒周期上浮、缩小至 42% 并淡出；按窗口缩放并限制边界，唤醒时清除。
 - 耳机根据音频输出活动显示音符；内置猫咪的有麦耳机根据录音会话活动驱动口型。只查询会话状态，不录制音频。
 - 「桌宠模型…」打开原生模型管理窗口。选择或拖入含 `model.json` 和 `pet.glb` 的文件夹，预览休息、按键、鼠标和睡觉，再点击「导入并使用」。也可切回内置橘猫或移除模型。
+- 从「桌宠模型…」的下拉列表可直接启用内置小黄狗。启用后可在「外观 → 组件」开关面罩、外卖箱、头盔和耳机。戴耳机时，小黄狗会在系统播放音频时显示音符。
 - 模型包格式见 [`../docs/external-models.md`](../docs/external-models.md)，可以导入仓库自带的 `examples/cream-bunny-model`。
 - 设置位于 `%LOCALAPPDATA%/OrangeCat/settings.json`，导入模型位于同目录的 `Models/`。只有从菜单开启「登录时启动」后才写入当前用户的启动项。
 

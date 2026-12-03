@@ -4,6 +4,13 @@
 #include <shellapi.h>
 #include <commctrl.h>
 namespace cat {
+fs::path modelPackagePath(const fs::path &library, const std::string &id) {
+    if (id == yellowDogModel)
+        return executableDir() / "resources" / yellowDogModel;
+    GUID guid;
+    check(CLSIDFromString(wide(id).c_str(), &guid), "Model identifier");
+    return library / wide(id);
+}
 namespace {
 HWND activePicker = nullptr;
 struct Picker {
@@ -37,16 +44,18 @@ struct Picker {
     void actions() {
         SetWindowTextW(use, t(selected == "draft" ? L"导入并使用" : L"使用此模型").c_str());
         EnableWindow(use, !damaged && selected != current);
-        ShowWindow(remove, !selected.empty() && selected != "draft" ? SW_SHOW : SW_HIDE);
+        ShowWindow(remove, !selected.empty() && selected != "draft" && selected != yellowDogModel
+                               ? SW_SHOW : SW_HIDE);
         ShowWindow(cancel, pending.empty() ? SW_HIDE : SW_SHOW);
         for (int i = 0; i < 4; i++)
             EnableWindow(GetDlgItem(window, 20 + i), !damaged);
     }
     void refresh() {
         SendMessageW(models, CB_RESETCONTENT, 0, 0);
-        ids = {""};
+        ids = {"", yellowDogModel};
         names.clear();
         names[""] = t(L"内置橘猫");
+        names[yellowDogModel] = t(L"小黄狗");
         fs::create_directories(library);
         for (auto &entry : fs::directory_iterator(library)) {
             if (!entry.is_directory() || entry.path().filename().wstring().starts_with(L"."))
@@ -65,7 +74,7 @@ struct Picker {
                 damagedIDs.insert(id);
             }
         }
-        std::sort(ids.begin() + 1, ids.end(), [&](auto &a, auto &b) {
+        std::sort(ids.begin() + 2, ids.end(), [&](auto &a, auto &b) {
             return CompareStringEx(LOCALE_NAME_USER_DEFAULT, SORT_DIGITSASNUMBERS | NORM_IGNORECASE,
                                    names[a].c_str(), -1, names[b].c_str(), -1, nullptr, nullptr,
                                    0) == CSTR_LESS_THAN;
@@ -131,7 +140,7 @@ struct Picker {
             if (selected.empty())
                 renderer->clearModel();
             else
-                renderer->selectModel(selected == "draft" ? pending : library / wide(selected));
+                renderer->selectModel(selected == "draft" ? pending : modelPackagePath(library, selected));
             restoreAppearance();
             damagedIDs.erase(selected);
             statusText(t(L"可将包含 model.json 和 pet.glb 的文件夹拖到此处。"));
@@ -139,8 +148,11 @@ struct Picker {
             damaged = true;
             damagedIDs.insert(selected);
             renderer->clearModel();
-            statusText(localizedFormat(L"模型可能已损坏，无法加载。可移除该模型。%@", settings->language,
-                                       {wide(e.what())}));
+            if (selected == yellowDogModel)
+                statusText(wide(e.what()));
+            else
+                statusText(localizedFormat(L"模型可能已损坏，无法加载。可移除该模型。%@", settings->language,
+                                           {wide(e.what())}));
         }
         renderer->setOpacity(damaged ? 0 : 1);
         motion = Motion{};
@@ -231,7 +243,7 @@ struct Picker {
         statusText(localizedFormat(L"已使用「%@」。", settings->language, {name}));
     }
     void erase() {
-        if (selected.empty() || selected == "draft")
+        if (selected.empty() || selected == "draft" || selected == yellowDogModel)
             return;
         auto name = names[selected], title = localizedFormat(L"移除「%@」？", settings->language, {name});
         auto cancelTitle = t(L"取消"), removeTitle = t(L"移除"), content = t(L"将从模型库移除已导入的副本。");
@@ -250,9 +262,7 @@ struct Picker {
         check(TaskDialogIndirect(&config, &result, nullptr, nullptr), "Remove model confirmation");
         if (result != IDYES)
             return;
-        GUID guid;
-        check(CLSIDFromString(wide(selected).c_str(), &guid), "Model identifier");
-        auto folder = library / wide(selected);
+        auto folder = modelPackagePath(library, selected);
         if (fs::weakly_canonical(folder).parent_path() != fs::weakly_canonical(library))
             throw std::runtime_error("Invalid model directory");
         if (current == selected) {
@@ -350,8 +360,7 @@ struct Picker {
         auto pose = motion.update(renderer->scene, renderer->keyboard, in, dt, sleep, settings->left,
                                   settings->facing, true,
                                   renderer->external ? renderer->external->workstationScale : 1);
-        if (renderer->external)
-            renderer->external->update(pose.rightTarget, pose.leftTarget, dt, sleep, false);
+        renderer->updateModel(pose, dt, sleep, false);
         auto overlays = renderer->sleepOverlays(sleepIcons, pose, time, float(GetDpiForWindow(window)) / 96);
         RECT rect;
         GetClientRect(viewport, &rect);
@@ -409,7 +418,8 @@ struct Picker {
             auto r = reinterpret_cast<RECT *>(lp);
             SetWindowPos(window, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                          SWP_NOZORDER);
-            layout();
+            if (models)
+                layout();
             return 0;
         }
         case WM_TIMER:
@@ -512,10 +522,14 @@ struct Picker {
 };
 } // namespace
 void showModelPicker(HWND owner, const fs::path &library, const std::string &current,
-                     const Settings &settings, std::function<void(const std::string &)> apply,
+                     const Settings &settings, const DialogScreen &screen,
+                     std::function<void(const std::string &)> apply,
                      std::function<void()> pump) {
     if (activePicker) {
         ShowWindow(activePicker, SW_RESTORE);
+        RECT bounds{};
+        if (GetWindowRect(activePicker, &bounds))
+            screen.center(activePicker, {bounds.right - bounds.left, bounds.bottom - bounds.top});
         SetForegroundWindow(activePicker);
         return;
     }
@@ -534,14 +548,16 @@ void showModelPicker(HWND owner, const fs::path &library, const std::string &cur
     cls.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&cls);
-    int dpi = GetDpiForWindow(owner);
+    const auto bounds = screen.centeredBounds({500, 540});
     HWND w = CreateWindowExW(WS_EX_APPWINDOW, cls.lpszClassName, p.t(L"桌宠模型").c_str(),
-                             WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(500, dpi, 96),
-                             MulDiv(540, dpi, 96), owner, nullptr, h, &p);
+                             WS_OVERLAPPEDWINDOW, bounds.left, bounds.top, bounds.right - bounds.left,
+                             bounds.bottom - bounds.top, owner, nullptr, h, &p);
     if (!w)
         throw std::runtime_error("Cannot create model window");
     activePicker = w;
     try {
+        const auto dpi = GetDpiForWindow(w);
+        screen.center(w, {MulDiv(500, dpi, 96), MulDiv(540, dpi, 96)});
         auto control = [&](const wchar_t *type, const wchar_t *title, DWORD style, int id) {
             auto child = CreateWindowW(type, title, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, w,
                                        reinterpret_cast<HMENU>(INT_PTR(id)), h, nullptr);

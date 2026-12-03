@@ -12,6 +12,16 @@ void Renderer::clearModel() {
     paletteView.Reset();
     weightsView.Reset();
 }
+void Renderer::updateModel(const Pose &pose, float dt, float sleep, bool music) {
+    if (!external)
+        return;
+    if (external->armCurves()) {
+        const std::array paws{pose.body[scene.slot("paw0")], pose.body[scene.slot("paw1")]};
+        external->update(pose.rightTarget, pose.leftTarget, dt, sleep, music, &paws);
+    } else {
+        external->update(pose.rightTarget, pose.leftTarget, dt, sleep, music);
+    }
+}
 void Renderer::selectModel(const fs::path &folder) {
     auto next = std::make_unique<ExternalPet>(folder);
     if (!modelVS || !modelPS || !modelLayout || !modelLayoutBuffer || !surfaceBuffer || !modelRaster) {
@@ -53,7 +63,7 @@ void Renderer::selectModel(const fs::path &folder) {
                                         &modelLayout),
               "Model input layout");
         D3D11_BUFFER_DESC b{};
-        b.ByteWidth = 16;
+        b.ByteWidth = 32;
         b.Usage = D3D11_USAGE_DYNAMIC;
         b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         b.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -201,9 +211,9 @@ void Renderer::drawExternal(bool transparent) {
         auto v = gpu.vertices.Get();
         context->IASetVertexBuffers(0, 1, &v, &stride, &offset);
         context->IASetIndexBuffer(gpu.indices.Get(), DXGI_FORMAT_R32_UINT, 0);
-        uint32_t layout[] = {uint32_t(p.matrixOffset), uint32_t(p.morphCount), uint32_t(p.vertices.size()),
-                             uint32_t(p.morphOffset)};
-        updateBuffer(modelLayoutBuffer.Get(), layout, 16);
+        uint32_t layout[8] = {uint32_t(p.matrixOffset), uint32_t(p.morphCount), uint32_t(p.vertices.size()),
+                             uint32_t(p.morphOffset), uint32_t(p.curveArm)};
+        updateBuffer(modelLayoutBuffer.Get(), layout, sizeof(layout));
         Surface surface = p.surface;
         int skin = model.skinTexture(p.material);
         if (skin >= 0)

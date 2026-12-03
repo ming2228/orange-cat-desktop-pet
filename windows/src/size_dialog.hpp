@@ -18,5 +18,6 @@ inline std::optional<int> parsePetWidth(std::wstring value) {
     }
     return {};
 }
-std::optional<int> showSizeDialog(HWND owner, int width, const std::string &language);
+struct DialogScreen;
+std::optional<int> showSizeDialog(HWND owner, int width, const std::string &language, const DialogScreen &);
 } // namespace cat

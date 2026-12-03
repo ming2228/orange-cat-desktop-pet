@@ -2,11 +2,13 @@
 #include "model_picker.hpp"
 #include "localization.hpp"
 #include "size_dialog.hpp"
+#include "settings_menu.hpp"
 #include <windowsx.h>
 #include <wtsapi32.h>
 #include <commctrl.h>
 namespace cat {
 
+static constexpr UINT trayIconId = 1;
 enum Command : UINT {
     Show = 100,
     InputToggle,
@@ -37,6 +39,8 @@ enum Command : UINT {
     ExternalSkin = 600,
     ExternalComponent = 800
 };
+
+
 App::App(HINSTANCE h, bool isolated, bool offscreen)
     : instance(h), settings(isolated), smoke(offscreen), preview(isolated && !offscreen) {
     if (preview) {
@@ -93,7 +97,7 @@ App::~App() {
     if (trayAdded) {
         NOTIFYICONDATAW n{sizeof(n)};
         n.hWnd = window;
-        n.uID = 1;
+        n.uID = trayIconId;
         Shell_NotifyIconW(NIM_DELETE, &n);
     }
     if (window) {
@@ -120,9 +124,7 @@ void App::activateModel(const std::string &id) {
     if (id.empty())
         renderer->clearModel();
     else {
-        GUID guid;
-        check(CLSIDFromString(wide(id).c_str(), &guid), "Model identifier");
-        renderer->selectModel(modelDirectory() / wide(id));
+        renderer->selectModel(modelPackagePath(modelDirectory(), id));
         auto &model = *renderer->external;
         if (settings.modelAppearance.is_object() && settings.modelAppearance.contains(id)) {
             auto state = settings.modelAppearance[id];
@@ -146,6 +148,8 @@ void App::activateModel(const std::string &id) {
     }
     settings.selectedModel = id;
     floating.clear();
+    musicNotes.clear();
+    lastMusic = 0;
 }
 Monitor App::selectedMonitor() {
     auto list = monitors();
@@ -217,7 +221,7 @@ void App::finishDrag() {
     lastMaintain = 0;
 }
 void App::changeSize() {
-    auto width = showSizeDialog(window, settings.width, settings.language);
+    auto width = showSizeDialog(window, settings.width, settings.language, dialogScreen(window));
     if (!width)
         return;
     if (editing)
@@ -250,7 +254,7 @@ void App::applyPointer() {
 void App::tray() {
     NOTIFYICONDATAW n{sizeof(n)};
     n.hWnd = window;
-    n.uID = 1;
+    n.uID = trayIconId;
     n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     n.uCallbackMessage = trayMessage;
     n.hIcon = icon;
@@ -380,14 +384,21 @@ HMENU App::buildMenu() {
     return root;
 }
 void App::menu() {
-    auto root = buildMenu();
-    POINT point;
+    if (settingsMenuOpen)
+        return;
+    POINT point{};
     GetCursorPos(&point);
     SetForegroundWindow(window);
-    UINT id = TrackPopupMenu(root, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, point.x, point.y, 0,
-                             window, nullptr);
-    PostMessageW(window, WM_NULL, 0, 0);
-    DestroyMenu(root);
+    settingsMenuOpen = true;
+    UINT id;
+    try {
+        id = showSettingsMenu(window, point, dialogScreen(window).workArea, Drag,
+                              [&] { return buildMenu(); }, [&](UINT option) { command(option); }, [&] { tick(); });
+    } catch (...) {
+        settingsMenuOpen = false;
+        throw;
+    }
+    settingsMenuOpen = false;
     if (id)
         command(id);
 }
@@ -432,7 +443,7 @@ void App::command(UINT id) {
         switch (id) {
         case Models:
             showModelPicker(
-                window, modelDirectory(), settings.selectedModel, settings,
+                window, modelDirectory(), settings.selectedModel, settings, dialogScreen(window),
                 [&](const std::string &selected) {
                     activateModel(selected);
                     rememberModel();
@@ -618,8 +629,7 @@ void App::tick() {
     Pose pose = motion.update(renderer->scene, renderer->keyboard, accumulated, renderDt, sleepProgress,
                               settings.left, settings.facing, settings.bubbles,
                               renderer->external ? renderer->external->workstationScale : 1);
-    if (renderer->external)
-        renderer->external->update(pose.rightTarget, pose.leftTarget, renderDt, sleepProgress, music);
+    renderer->updateModel(pose, renderDt, sleepProgress, music);
     accumulated = {};
     RECT rect;
     GetClientRect(window, &rect);
@@ -663,25 +673,8 @@ void App::tick() {
         overlays.insert(overlays.end(), icons.begin(), icons.end());
     } else
         sleepIcons.clear();
-    if (renderer->external || !settings.components || sleepProgress > 0)
-        musicNotes.clear();
-    else {
-        std::vector<V2> anchors;
-        for (auto &value : renderer->scene.manifest.at("musicNoteAnchors")) {
-            auto point =
-                renderer->project(pose.body[renderer->scene.slot("headphones")].point(vector3(value)), cam);
-            anchors.push_back({point.first / scale, viewHeight - point.second / scale});
-        }
-        for (auto &note : musicNotes.update(anchors, music, t, viewWidth, viewHeight)) {
-            const wchar_t *symbols[] = {L"♪", L"♫", L"♩", L"♫"};
-            Overlay o{symbols[note.symbol], note.center.x * scale, rect.bottom - note.center.y * scale,
-                      note.alpha,           note.scale * scale,    false};
-            o.artwork = OverlayArtwork::MusicNote;
-            o.extent = note.extent;
-            o.symbol = note.symbol;
-            overlays.push_back(o);
-        }
-    }
+    auto notes = renderer->musicNoteOverlays(musicNotes, pose, settings.components, music, t, scale);
+    overlays.insert(overlays.end(), notes.begin(), notes.end());
     if (editing) {
         for (bool button : {false, true}) {
             auto r = dragBar(button);
@@ -739,6 +732,10 @@ LRESULT App::message(UINT m, WPARAM wp, LPARAM lp) {
         }
         return DefWindowProcW(window, m, wp, lp);
     }
+    case WM_INPUT_DEVICE_CHANGE:
+        if (wp == GIDC_REMOVAL)
+            input.removeDevice(reinterpret_cast<HANDLE>(lp));
+        return 0;
     case trayMessage:
         if (LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == NIN_SELECT ||
             LOWORD(lp) == NIN_KEYSELECT)
@@ -946,7 +943,7 @@ int App::smokeTest(const fs::path &output, const fs::path &example) {
             for (int i = 0; i < 30; i++) {
                 auto pose = test.update(renderer->scene, renderer->keyboard, in, 1.f / 30, sleep, false,
                                         false, false, renderer->external->workstationScale);
-                renderer->external->update(pose.rightTarget, pose.leftTarget, 1.f / 30, sleep, false);
+                renderer->updateModel(pose, 1.f / 30, sleep, false);
                 renderer->draw(pose, 0, {}, false);
             }
             renderer->snapshot(output / (std::string(name) + ".png"));
@@ -954,12 +951,44 @@ int App::smokeTest(const fs::path &output, const fs::path &example) {
         renderer->clearModel();
         capture("restored-cat", {}, 0);
     }
+    auto dogOutput = output / "yellow-dog";
+    fs::create_directories(dogOutput);
+    activateModel(yellowDogModel);
+    renderer->selectKeyboard("84");
+    Motion dogMotion;
+    auto captureDog = [&](const char *name, const Input &in, float sleep, bool accessories) {
+        Pose pose;
+        for (int i = 0; i < 12; i++) {
+            pose = dogMotion.update(renderer->scene, renderer->keyboard, in, 1.f / 30, sleep, false,
+                                    false, false, renderer->external->workstationScale);
+            renderer->updateModel(pose, 1.f / 30, sleep, accessories);
+        }
+        MusicNotes notes;
+        renderer->musicNoteOverlays(notes, pose, 0, accessories, 1.);
+        auto overlays = renderer->musicNoteOverlays(notes, pose, 0, accessories, 1.40);
+        if (accessories && overlays.size() != 2)
+            throw std::runtime_error("Yellow Dog headphones did not emit music notes");
+        renderer->draw(pose, 0, overlays, false);
+        renderer->snapshot(dogOutput / (std::string(name) + ".png"));
+    };
+    captureDog("idle", {}, 0, false);
+    captureDog("input", active, 0, false);
+    captureDog("sleep", {}, 1, false);
+    for (auto id : {"face-mask", "delivery-box", "helmet", "headphones"})
+        renderer->external->toggleComponent(id);
+    captureDog("accessories", {}, 0, true);
+    activateModel("");
+    activateModel(yellowDogModel);
+    if (renderer->external->components.size() != 4 || !renderer->external->musicNotePositions())
+        throw std::runtime_error("Yellow Dog appearance did not restore after switching models");
+    activateModel("");
     std::ofstream(output / "result.json") << json({{"ok", true},
                                                    {"renderer", "Direct3D 11 + DirectComposition"},
                                                    {"keyboardLayouts", 7},
                                                    {"skins", 4},
                                                    {"samples", example.empty() ? 16 : 20},
-                                                   {"externalModel", !example.empty()}})
+                                                   {"externalModel", !example.empty()},
+                                                   {"builtInYellowDog", true}})
                                                  .dump(2);
     return 0;
 }

@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
-project(OrangeCatWindows VERSION 0.1.0 LANGUAGES CXX RC)
+project(OrangeCatWindows VERSION 0.1.1 LANGUAGES CXX RC)
 if(NOT WIN32)
   message(FATAL_ERROR "OrangeCatWindows requires Windows")
 endif()
 add_executable(OrangeCat WIN32
-  src/main.cpp src/app.cpp src/platform.cpp src/motion.cpp src/renderer.cpp src/size_dialog.cpp src/usage_guide.cpp
+  src/main.cpp src/app.cpp src/platform.cpp src/motion.cpp src/renderer.cpp src/size_dialog.cpp src/settings_menu.cpp src/usage_guide.cpp
   src/external.cpp src/renderer_external.cpp src/renderer_effects.cpp src/model_picker.cpp app.rc)
 target_compile_features(OrangeCat PRIVATE cxx_std_20)
 target_include_directories(OrangeCat PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -24,6 +24,7 @@ add_custom_command(TARGET OrangeCat POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../assets/ui" "$<TARGET_FILE_DIR:OrangeCat>/resources/ui"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/assets/localizations" "$<TARGET_FILE_DIR:OrangeCat>/resources/localizations"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../assets/orange-cat" "$<TARGET_FILE_DIR:OrangeCat>/resources/orange-cat"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../assets/yellow-dog" "$<TARGET_FILE_DIR:OrangeCat>/resources/yellow-dog"
   COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pet.hlsl" "$<TARGET_FILE_DIR:OrangeCat>/resources/pet.hlsl"
   COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/../assets/three-LICENSE.txt" "$<TARGET_FILE_DIR:OrangeCat>/resources/three-LICENSE.txt"
   COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-LICENSE.txt" "$<TARGET_FILE_DIR:OrangeCat>/resources/json-LICENSE.txt"

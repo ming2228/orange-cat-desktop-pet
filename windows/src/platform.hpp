@@ -38,9 +38,19 @@ class RawMouseMotion {
         return delta;
     }
 };
+class RawKeyboardState {
+    std::map<std::string, std::set<HANDLE>> devicesByKey;
+
+  public:
+    bool press(HANDLE device, const std::string &key);
+    bool release(HANDLE device, const std::string &key);
+    void removeDevice(HANDLE device);
+    bool contains(const std::string &key) const { return devicesByKey.contains(key); }
+    void clear() { devicesByKey.clear(); }
+};
 class DesktopInput {
     Input pending;
-    std::set<std::string> held;
+    RawKeyboardState held;
     RawMouseMotion mouseMotion;
     bool enabled = false;
     struct Protection {
@@ -54,6 +64,7 @@ class DesktopInput {
     ~DesktopInput();
     void enable(HWND, bool);
     uint8_t accept(HRAWINPUT);
+    void removeDevice(HANDLE);
     Input read(bool passwordPause, bool locked);
     bool running() const { return enabled; }
 };
@@ -64,6 +75,12 @@ struct Monitor {
     std::string id;
 };
 std::vector<Monitor> monitors();
+struct DialogScreen {
+    RECT bounds, workArea;
+    RECT centeredBounds(SIZE size) const;
+    void center(HWND window, SIZE size) const;
+};
+DialogScreen dialogScreen(HWND owner);
 bool fullScreenOn(HMONITOR, HWND own);
 bool isFullScreenBounds(RECT window, RECT screen, RECT work);
 struct Visibility {

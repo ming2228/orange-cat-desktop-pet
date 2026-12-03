@@ -46,6 +46,7 @@ try {
         $resourceDir = Join-Path $outputDir 'resources'
         New-Item -ItemType Directory -Force $resourceDir | Out-Null
         Copy-Item (Join-Path $projectDir '..\assets\orange-cat') $resourceDir -Recurse -Force
+        Copy-Item (Join-Path $projectDir '..\assets\yellow-dog') $resourceDir -Recurse -Force
         Copy-Item (Join-Path $projectDir '..\assets\ui') $resourceDir -Recurse -Force
         Copy-Item (Join-Path $projectDir 'assets\localizations') $resourceDir -Recurse -Force
         Copy-Item (Join-Path $projectDir 'shaders\pet.hlsl') $resourceDir -Force

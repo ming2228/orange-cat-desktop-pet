@@ -15,6 +15,7 @@ class App {
     HICON icon = nullptr;
     UINT taskbarCreated = 0;
     bool trayAdded = false, editing = false, locked = false, smoke = false, closing = false, preview = false;
+    bool settingsMenuOpen = false;
     bool actualVisible = false, fullscreen = false;
     double lastMaintain = 0, lastAudio = 0, lastFrame = 0, lastActivity = 0, nextFrame = 0, lastMusic = 0,
            mouthPhase = 0;

@@ -80,6 +80,11 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("Render states unexpectedly identical");
         }
         std::cout << "PASS 20 PNG alpha/coverage checks and 7 state comparisons\n";
+        auto dogIdle = decode(wic.Get(), dir / "yellow-dog" / "idle.png");
+        for (auto name : {"input", "sleep", "accessories"})
+            if (decode(wic.Get(), dir / "yellow-dog" / (std::string(name) + ".png")) == dogIdle)
+                throw std::runtime_error("Yellow Dog visual state did not change");
+        std::cout << "PASS Yellow Dog input, sleep and accessory renders\n";
         auto clean = decode(wic.Get(), dir / "effects" / "sleep-cleared.png");
         for (auto name : {"sleep-036", "sleep-142", "sleep-247"}) {
             auto image = decode(wic.Get(), dir / "effects" / (std::string(name) + ".png"));

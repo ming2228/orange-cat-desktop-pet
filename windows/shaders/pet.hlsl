@@ -23,6 +23,22 @@ struct Varying {
     float2 uv : TEXCOORD0;
     nointerpolation uint material : TEXCOORD1;
 };
+void sampleArm(float4x4 curve, float t, float angle, out float3 position, out float3 normal) {
+    float s = 1 - t;
+    float3 a = float3(curve[0][0], curve[1][0], curve[2][0]),
+           b = float3(curve[0][1], curve[1][1], curve[2][1]),
+           c = float3(curve[0][2], curve[1][2], curve[2][2]),
+           d = float3(curve[0][3], curve[1][3], curve[2][3]);
+    float3 center = a * s * s * s + b * 3 * s * s * t + c * 3 * s * t * t + d * t * t * t;
+    float3 tangent = (b - a) * s * s + (c - b) * 2 * s * t + (d - c) * t * t;
+    tangent = dot(tangent, tangent) < 1e-8 ? float3(0, 0, 1) : normalize(tangent);
+    float3 width = cross(float3(0, 1, 0), tangent);
+    width = dot(width, width) < 1e-8 ? float3(1, 0, 0) : normalize(width);
+    float3 depth = cross(tangent, width);
+    float radius = .184 - .052 * smoothstep(0, 1, t), wrist = 1 - .17 * smoothstep(.77, 1, t);
+    position = center + width * (cos(angle) * radius) + depth * (sin(angle) * radius * wrist);
+    normal = normalize(width * cos(angle) + depth * (sin(angle) / wrist));
+}
 Varying petVertex(Vertex input, uint index : SV_VertexID) {
     Varying o;
     float3 positionLocal = input.position, normal = input.normal;
@@ -41,23 +57,9 @@ Varying petVertex(Vertex input, uint index : SV_VertexID) {
         positionLocal.x *= lerp(.72, 1, mouthOpening);
         positionLocal.y *= lerp(.20, 1, mouthOpening);
     }
-    if (style == 3 || style == 4) {
-        float4x4 curve = style == 3 ? rightArm : leftArm;
-        float t = uv.x, s = 1 - t;
-        float3 a = float3(curve[0][0], curve[1][0], curve[2][0]),
-               b = float3(curve[0][1], curve[1][1], curve[2][1]),
-               c = float3(curve[0][2], curve[1][2], curve[2][2]),
-               d = float3(curve[0][3], curve[1][3], curve[2][3]);
-        float3 center = a * s * s * s + b * 3 * s * s * t + c * 3 * s * t * t + d * t * t * t;
-        float3 tangent = (b - a) * s * s + (c - b) * 2 * s * t + (d - c) * t * t;
-        tangent = dot(tangent, tangent) < 1e-8 ? float3(0, 0, 1) : normalize(tangent);
-        float3 width = cross(float3(0, 1, 0), tangent);
-        width = dot(width, width) < 1e-8 ? float3(1, 0, 0) : normalize(width);
-        float3 depth = cross(tangent, width);
-        float radius = .184 - .052 * smoothstep(0, 1, t), wrist = 1 - .17 * smoothstep(.77, 1, t);
-        positionLocal = center + width * (cos(uv.y) * radius) + depth * (sin(uv.y) * radius * wrist);
-        normal = normalize(width * cos(uv.y) + depth * (sin(uv.y) / wrist));
-    } else if (style == 5) {
+    if (style == 3 || style == 4)
+        sampleArm(style == 3 ? rightArm : leftArm, uv.x, uv.y, positionLocal, normal);
+    else if (style == 5) {
         float flex = max(0, (uv.x - .18) / .82), swing = tailBend.x, curl = tailBend.y;
         positionLocal += (float3(-.33, .17, .20) * swing + float3(.08, -.32, .14) * curl) * flex * flex;
         uint ti = index - (uint)tailBend.z;
@@ -159,6 +161,7 @@ StructuredBuffer<float> morphWeights : register(t6);
 StructuredBuffer<float3> morphDeltas : register(t7);
 cbuffer ModelLayout : register(b2) {
     uint matrixOffset, morphCount, morphVertexCount, morphOffset;
+    uint curveArm;
 };
 cbuffer ModelSurface : register(b3) {
     float3 emissive;
@@ -204,33 +207,38 @@ struct ModelVarying {
     nointerpolation uint mirrored : TEXCOORD5;
 };
 ModelVarying modelVertex(ModelVertex input, uint index : SV_VertexID) {
-    uint4 j = (uint4)input.joints + matrixOffset;
-    float4x4 model = palette[j.x] * input.weights.x + palette[j.y] * input.weights.y +
-                     palette[j.z] * input.weights.z + palette[j.w] * input.weights.w;
-    float3 p = input.position, n = input.normal;
-    for (uint t = 0; t < morphCount; t++) {
-        uint offset = (t * morphVertexCount + index) * 2;
-        float weight = morphWeights[morphOffset + t];
-        p += morphDeltas[offset] * weight;
-        n += morphDeltas[offset + 1] * weight;
-    }
-    float3 x = float3(model[0][0], model[1][0], model[2][0]),
-           y = float3(model[0][1], model[1][1], model[2][1]),
-           z = float3(model[0][2], model[1][2], model[2][2]);
-    float3 cofactor = cross(y, z);
-    float sign = dot(x, cofactor) < 0 ? -1 : 1;
     ModelVarying o;
-    o.normal = sign * (cofactor * n.x + cross(z, x) * n.y + cross(x, y) * n.z);
-    float4 world = mul(model, float4(p, 1));
-    o.position = mul(camera, world);
-    o.world = world.xyz;
+    if (curveArm) {
+        sampleArm(curveArm == 1 ? rightArm : leftArm, input.uv0.x, input.uv0.y * 6.283185307,
+                  o.world, o.normal);
+        o.mirrored = 0;
+    } else {
+        uint4 j = (uint4)input.joints + matrixOffset;
+        float4x4 model = palette[j.x] * input.weights.x + palette[j.y] * input.weights.y +
+                         palette[j.z] * input.weights.z + palette[j.w] * input.weights.w;
+        float3 p = input.position, n = input.normal;
+        for (uint t = 0; t < morphCount; t++) {
+            uint offset = (t * morphVertexCount + index) * 2;
+            float weight = morphWeights[morphOffset + t];
+            p += morphDeltas[offset] * weight;
+            n += morphDeltas[offset + 1] * weight;
+        }
+        float3 x = float3(model[0][0], model[1][0], model[2][0]),
+               y = float3(model[0][1], model[1][1], model[2][1]),
+               z = float3(model[0][2], model[1][2], model[2][2]);
+        float3 cofactor = cross(y, z);
+        float sign = dot(x, cofactor) < 0 ? -1 : 1;
+        o.normal = sign * (cofactor * n.x + cross(z, x) * n.y + cross(x, y) * n.z);
+        o.world = mul(model, float4(p, 1)).xyz;
+        o.mirrored = sign < 0;
+    }
+    o.position = mul(camera, float4(o.world, 1));
     o.color = input.color;
     o.uv0 = input.uv0;
     o.uv1 = input.uv1;
     o.uv2 = input.uv2;
     o.uv3 = input.uv3;
     o.uv4 = input.uv4;
-    o.mirrored = sign < 0;
     return o;
 }
 float4 modelFragment(ModelVarying input, bool front : SV_IsFrontFace) : SV_TARGET {
@@ -276,8 +284,16 @@ float4 modelFragment(ModelVarying input, bool front : SV_IsFrontFace) : SV_TARGE
                  (diffuse + specular * directSpecular(n, v, key, kd, rough));
         color += rd * toLinear(float3(228, 222, 255) / 255) * 1.55 *
                  (diffuse + specular * directSpecular(n, v, rim, rd, rough));
-        color += emissive * ((textureFlags & 8) ? modelEmissive.Sample(emissiveSampler, input.uv3).rgb
-                                                : float3(1, 1, 1));
+        float3 emission = emissive * ((textureFlags & 8) ? modelEmissive.Sample(emissiveSampler, input.uv3).rgb
+                                                         : float3(1, 1, 1));
+        if (surfaceFlags & 16) {
+            const float3 luminance = float3(.2126, .7152, .0722);
+            float illumination = dot(color, luminance) / max(dot(base.rgb, luminance), 1e-4);
+            float peak = max(base.r, max(base.g, base.b));
+            float gain = min(1.25 * illumination / (.25 + illumination), 1.0 / max(peak, 1e-4));
+            return float4(toSRGB(saturate(base.rgb * gain + emission)) * alpha, alpha);
+        }
+        color += emission;
     }
     return float4(toSRGB(toneMap(color)) * alpha, alpha);
 }
