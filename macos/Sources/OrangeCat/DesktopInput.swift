@@ -1,6 +1,7 @@
 import Carbon
 import CoreGraphics
 import Foundation
+import IOKit.hid
 
 struct InputFrame {
     var keys: [String] = []
@@ -16,6 +17,59 @@ struct InputFrame {
     }
 }
 
+struct CapsLockInput {
+    private enum QuartzState { case released, held, pulse(until: TimeInterval) }
+
+    private var keyboards: Set<ObjectIdentifier> = []
+    private var reporting: Set<ObjectIdentifier> = []
+    private var held: Set<ObjectIdentifier> = []
+    private var quartz = QuartzState.released
+
+    mutating func connect(_ keyboard: ObjectIdentifier) {
+        keyboards.insert(keyboard)
+    }
+
+    mutating func disconnect(_ keyboard: ObjectIdentifier) {
+        keyboards.remove(keyboard)
+        reporting.remove(keyboard)
+        held.remove(keyboard)
+    }
+
+    mutating func report(_ keyboard: ObjectIdentifier, down: Bool) {
+        guard keyboards.contains(keyboard) else { return }
+        reporting.insert(keyboard)
+        quartz = .released
+        if down { held.insert(keyboard) } else { held.remove(keyboard) }
+    }
+
+    mutating func quartzEvent(_ type: CGEventType, at time: TimeInterval) {
+        guard reporting.isEmpty else { return }
+        switch type {
+        case .keyDown: quartz = .held
+        case .keyUp: quartz = .released
+        case .flagsChanged:
+            if case .held = quartz { return }
+            // A changed locking flag gives no physical release time.
+            quartz = .pulse(until: time + 0.13)
+        default: break
+        }
+    }
+
+    func isDown(at time: TimeInterval) -> Bool {
+        if !reporting.isEmpty { return !held.isEmpty }
+        switch quartz {
+        case .released: return false
+        case .held: return true
+        case .pulse(let until): return time < until
+        }
+    }
+
+    mutating func releaseAll() {
+        held.removeAll()
+        quartz = .released
+    }
+}
+
 final class DesktopInput {
     var enabled = false
     var pauseForPassword = true
@@ -25,8 +79,9 @@ final class DesktopInput {
     private var frame = InputFrame()
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var capsManager: IOHIDManager?
+    private var capsLock = CapsLockInput()
     private var nextCheck: TimeInterval = 0
-    private var capsExpires: TimeInterval = 0
     private var secure = false
     var running: Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
 
@@ -52,7 +107,7 @@ final class DesktopInput {
             nextCheck = now + 1
         }
         updateProtection()
-        if now >= capsExpires { frame.keys.removeAll { $0 == "CapsLock" } }
+        updateCapsLock(at: now)
         let sample = frame
         frame.presses.removeAll(keepingCapacity: true)
         frame.dx = 0
@@ -64,8 +119,14 @@ final class DesktopInput {
     func stop() {
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
+        if let capsManager {
+            IOHIDManagerUnscheduleFromRunLoop(capsManager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            IOHIDManagerClose(capsManager, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
         source = nil
         tap = nil
+        capsManager = nil
+        capsLock = CapsLockInput()
         frame = InputFrame()
     }
 
@@ -88,6 +149,68 @@ final class DesktopInput {
         self.source = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
+        startCapsLockMonitor()
+    }
+
+    private static let capsElement: [String: Int] = [
+        kIOHIDElementUsagePageKey: kHIDPage_KeyboardOrKeypad,
+        kIOHIDElementUsageKey: kHIDUsage_KeyboardCapsLock,
+    ]
+
+    private func startCapsLockMonitor() {
+        let options = IOOptionBits(kIOHIDOptionsTypeNone)
+        let manager = IOHIDManagerCreate(nil, options)
+        let keyboards = [kHIDUsage_GD_Keyboard, kHIDUsage_GD_Keypad].map { usage in
+            [kIOHIDDeviceUsagePageKey: kHIDPage_GenericDesktop, kIOHIDDeviceUsageKey: usage]
+        }
+        IOHIDManagerSetDeviceMatchingMultiple(manager, keyboards as CFArray)
+        IOHIDManagerSetInputValueMatching(manager, Self.capsElement as CFDictionary)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, result, _, device in
+            guard result == kIOReturnSuccess, let context else { return }
+            let monitor = Unmanaged<DesktopInput>.fromOpaque(context).takeUnretainedValue()
+            monitor.connectCapsKeyboard(device)
+        }, context)
+        IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
+            guard let context else { return }
+            let monitor = Unmanaged<DesktopInput>.fromOpaque(context).takeUnretainedValue()
+            monitor.capsLock.disconnect(ObjectIdentifier(device))
+            monitor.updateCapsLock(at: ProcessInfo.processInfo.systemUptime)
+        }, context)
+        IOHIDManagerRegisterInputValueCallback(manager, { context, result, _, value in
+            guard result == kIOReturnSuccess, let context else { return }
+            let monitor = Unmanaged<DesktopInput>.fromOpaque(context).takeUnretainedValue()
+            monitor.acceptCapsValue(value)
+        }, context)
+        // Open for shared observation so the OS still handles the input-source shortcut.
+        guard IOHIDManagerOpen(manager, options) == kIOReturnSuccess else {
+            IOHIDManagerClose(manager, options)
+            return
+        }
+        capsManager = manager
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+    }
+
+    private func connectCapsKeyboard(_ keyboard: IOHIDDevice) {
+        guard let elements = IOHIDDeviceCopyMatchingElements(keyboard, Self.capsElement as CFDictionary, 0) as? [IOHIDElement],
+              !elements.isEmpty else { return }
+        capsLock.connect(ObjectIdentifier(keyboard))
+        updateCapsLock(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func acceptCapsValue(_ value: IOHIDValue) {
+        guard enabled, permitted else { return }
+        updateProtection()
+        let element = IOHIDValueGetElement(value)
+        guard !secure, IOHIDElementGetUsagePage(element) == kHIDPage_KeyboardOrKeypad,
+              IOHIDElementGetUsage(element) == kHIDUsage_KeyboardCapsLock else { return }
+        let device = IOHIDElementGetDevice(element)
+        capsLock.report(ObjectIdentifier(device), down: IOHIDValueGetIntegerValue(value) != 0)
+        updateCapsLock(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func updateCapsLock(at time: TimeInterval) {
+        setKey("CapsLock", down: !secure && capsLock.isDown(at: time))
     }
 
     private func updateProtection() {
@@ -95,6 +218,7 @@ final class DesktopInput {
         if next != secure { frame = InputFrame() }
         secure = next
         if next {
+            capsLock.releaseAll()
             frame.keys.removeAll(keepingCapacity: true)
             frame.presses.removeAll(keepingCapacity: true)
             if pauseForPassword { frame = InputFrame(protected: true) }
@@ -105,6 +229,7 @@ final class DesktopInput {
     private func accept(_ type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             frame = InputFrame()
+            capsLock.releaseAll()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
@@ -113,13 +238,17 @@ final class DesktopInput {
         guard !frame.protected else { return }
         switch type {
         case .keyDown, .keyUp, .flagsChanged:
-            guard !secure, let key = Self.keyNames[event.getIntegerValueField(.keyboardEventKeycode)] else { return }
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            guard !secure, let key = Self.keyNames[code] else { return }
+            if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return }
+            if key == "CapsLock" {
+                let time = ProcessInfo.processInfo.systemUptime
+                capsLock.quartzEvent(type, at: time)
+                updateCapsLock(at: time)
+                return
+            }
             if type == .flagsChanged {
-                let code = event.getIntegerValueField(.keyboardEventKeycode)
-                if key == "CapsLock" {
-                    capsExpires = ProcessInfo.processInfo.systemUptime + 0.13
-                    setKey(key, down: true)
-                } else if key == "Fn" {
+                if key == "Fn" {
                     setKey(key, down: event.flags.contains(.maskSecondaryFn))
                 } else if let (side, pair, group) = Self.modifiers[code] {
                     let flags = event.flags.rawValue
@@ -127,7 +256,6 @@ final class DesktopInput {
                     setKey(key, down: down)
                 }
             } else {
-                if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return }
                 setKey(key, down: type == .keyDown)
             }
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:

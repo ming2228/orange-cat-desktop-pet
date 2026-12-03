@@ -32,6 +32,7 @@ enum OrangeCat {
         try checkMenu(renderer)
         try checkStandby(renderer, output: output)
         try checkShortTap(renderer, resources: resources)
+        try checkCapsLockInput()
         try checkAudioActivity()
         try checkAnimationTriggers()
         try checkBuiltInYellowDog(renderer, resources: resources, output: output)
@@ -68,6 +69,39 @@ enum OrangeCat {
         }
         if let example { try checkExternalModel(renderer, example: example, output: output) }
         try checkWakeInput(renderer)
+    }
+
+    private static func checkCapsLockInput() throws {
+        var caps = CapsLockInput()
+        let internalKeyboard = NSObject(), externalKeyboard = NSObject()
+        let first = ObjectIdentifier(internalKeyboard), second = ObjectIdentifier(externalKeyboard)
+
+        caps.quartzEvent(.flagsChanged, at: 0)
+        guard caps.isDown(at: 0.1), !caps.isDown(at: 0.2) else { throw PetError.resource("Caps Lock 修饰状态回退") }
+        caps.quartzEvent(.keyDown, at: 1)
+        guard caps.isDown(at: 2) else { throw PetError.resource("Quartz Caps Lock 按住状态") }
+        caps.quartzEvent(.keyUp, at: 2)
+        guard !caps.isDown(at: 2) else { throw PetError.resource("Quartz Caps Lock 松开状态") }
+
+        caps.connect(first)
+        caps.connect(second)
+        caps.quartzEvent(.flagsChanged, at: 3)
+        guard caps.isDown(at: 3), !caps.isDown(at: 3.2) else { throw PetError.resource("未收到物理事件时保留 Caps Lock 回退") }
+        caps.report(first, down: true)
+        caps.quartzEvent(.keyUp, at: 3.3)
+        guard caps.isDown(at: 4) else { throw PetError.resource("Caps Lock 长按应保持到物理松开") }
+        caps.report(second, down: true)
+        caps.report(first, down: false)
+        guard caps.isDown(at: 5) else { throw PetError.resource("同时使用两把键盘时保留按住状态") }
+        caps.disconnect(second)
+        caps.quartzEvent(.flagsChanged, at: 5)
+        guard !caps.isDown(at: 5) else { throw PetError.resource("拔掉键盘和输入法切换不能留下 Caps Lock 状态") }
+        caps.report(first, down: true)
+        caps.releaseAll()
+        guard !caps.isDown(at: 6) else { throw PetError.resource("进入安全输入时清除 Caps Lock 状态") }
+        caps.disconnect(first)
+        caps.quartzEvent(.flagsChanged, at: 7)
+        guard caps.isDown(at: 7), !caps.isDown(at: 8) else { throw PetError.resource("无 HID 键盘时恢复 Quartz 回退") }
     }
 
     private static func checkWakeInput(_ renderer: PetRenderer) throws {
