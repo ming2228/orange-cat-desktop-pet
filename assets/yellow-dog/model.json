@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "name": "小黄狗",
+  "forward": "+Z",
+  "scale": 1,
+  "seat": "Seat",
+  "arms": {
+    "left": {
+      "shoulder": "L_Shoulder",
+      "elbow": "L_Elbow",
+      "wrist": "L_Wrist",
+      "contact": "L_Contact",
+      "followForearm": true
+    },
+    "right": {
+      "shoulder": "R_Shoulder",
+      "elbow": "R_Elbow",
+      "wrist": "R_Wrist",
+      "contact": "R_Contact",
+      "followForearm": true
+    }
+  },
+  "animations": {
+    "idle": "Idle",
+    "sleep": "Sleep"
+  },
+  "appearance": {
+    "components": [
+      {
+        "id": "face-mask",
+        "name": "面罩",
+        "nodes": ["FaceMask"],
+        "defaultVisible": false
+      },
+      {
+        "id": "delivery-box",
+        "name": "外卖箱",
+        "nodes": ["DeliveryBox"],
+        "defaultVisible": false
+      },
+      {
+        "id": "helmet",
+        "name": "头盔",
+        "nodes": ["Helmet"],
+        "defaultVisible": false
+      },
+      {
+        "id": "headphones",
+        "name": "耳机",
+        "nodes": ["Headphones"],
+        "musicNoteAnchors": ["MusicNoteRight", "MusicNoteLeft"],
+        "defaultVisible": false
+      }
+    ]
+  }
+}

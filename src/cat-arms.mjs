@@ -21,7 +21,7 @@ function pawSurface(x, y, z) {
   );
 }
 
-const pawGeometry = new THREE.SphereGeometry(1, 40, 28);
+export const pawGeometry = new THREE.SphereGeometry(1, 40, 28);
 const pawVertices = pawGeometry.attributes.position;
 for (let index = 0; index < pawVertices.count; index += 1) {
   const position = pawSurface(pawVertices.getX(index), pawVertices.getY(index), pawVertices.getZ(index));

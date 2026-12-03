@@ -65,11 +65,12 @@ export async function prepareAppearance(appearance, document, parser, scene) {
   }
 
   const usedNodes = new Set();
+  const musicNoteAnchors = [];
   for (const component of components) {
     if (component.defaultVisible !== undefined && typeof component.defaultVisible !== 'boolean') throw invalid();
     if (!Array.isArray(component.nodes) || !component.nodes.length || component.nodes.length > 32) throw invalid();
-    for (const name of component.nodes) {
-      const node = nodes.get(findUnique(document.nodes, name));
+    const componentRoots = component.nodes.map(name => nodes.get(findUnique(document.nodes, name)));
+    for (const node of componentRoots) {
       if (!node || usedNodes.has(node)) throw invalid();
       usedNodes.add(node);
       let matched = false;
@@ -81,10 +82,24 @@ export async function prepareAppearance(appearance, document, parser, scene) {
       });
       if (!matched) throw invalid();
     }
+    if (component.musicNoteAnchors !== undefined) {
+      const names = component.musicNoteAnchors;
+      if (!Array.isArray(names) || names.length !== 2 || names[0] === names[1]) throw invalid();
+      const anchors = names.map(name => nodes.get(findUnique(document.nodes, name)));
+      const belongsToComponent = anchor => {
+        for (let node = anchor; node; node = node.parent) {
+          if (componentRoots.includes(node)) return true;
+        }
+        return false;
+      };
+      if (!anchors.every(belongsToComponent)) throw invalid();
+      musicNoteAnchors.push({ component: component.id, anchors });
+    }
   }
 
   return {
     meshes,
+    musicNoteAnchors,
     catalog: {
       skins: skins.map(({ id, name }) => ({ id, name: name.trim() })),
       components: components.map(({ id, name, defaultVisible }) => ({ id, name: name.trim(), defaultVisible: defaultVisible ?? false })),

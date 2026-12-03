@@ -34,6 +34,7 @@ enum OrangeCat {
         try checkShortTap(renderer, resources: resources)
         try checkAudioActivity()
         try checkAnimationTriggers()
+        try checkBuiltInYellowDog(renderer, resources: resources, output: output)
         let idle = try renderer.snapshot(input: InputFrame())
         let input = InputFrame(keys: ["KeyW"], presses: ["KeyW"], dx: 28, dy: -11, buttons: 1, clicks: 1)
         let active = try renderer.snapshot(input: input)
@@ -425,6 +426,7 @@ enum OrangeCat {
         guard let id = appliedID, let model = renderer.externalPet, applyCount == 1,
               !use.isEnabled, list.titleOfSelectedItem?.contains(package.name) == true
         else { throw PetError.resource("模型窗口的导入并使用操作") }
+        let importedIndex = list.indexOfSelectedItem
         let preview = try snapshot()
         let fallingAsleep = try renderer.snapshot(input: InputFrame(), sleepProgress: 0.5)
         let resting = try renderer.snapshot(input: InputFrame(), sleeping: true)
@@ -441,7 +443,8 @@ enum OrangeCat {
         _ = try snapshot()
         let pose = model.poseBuffers[0]
         let initialPose = Data(bytes: pose.contents(), count: pose.length)
-        let key = try snapshot(InputFrame(keys: ["KeyW"], presses: ["KeyW"]), dt: 0.08)
+        let previewKey = model.usesCurveArms ? "KeyA" : "KeyW"
+        let key = try snapshot(InputFrame(keys: [previewKey], presses: [previewKey]), dt: 0.08)
         let keyboardPose = Data(bytes: pose.contents(), count: pose.length)
         let mouse = try snapshot(InputFrame(dx: 25, dy: -9, buttons: 1, clicks: 1), dt: 0.08)
         guard preview != original, key != preview, mouse != key, initialPose != keyboardPose,
@@ -497,7 +500,7 @@ enum OrangeCat {
         }
         var oldCache = record
         oldCache["version"] = ExternalModelData.version - 1
-        try checkCacheRecovery(oldCache, preparations: 1, message: "旧版采样器缓存应迁移一次")
+        try checkCacheRecovery(oldCache, preparations: 1, message: "旧版模型缓存应迁移一次")
         if var images = record["images"] as? [String: Data], let first = images.keys.first {
             images[first] = Data("invalid image".utf8)
             var damagedTextures = record
@@ -521,7 +524,7 @@ enum OrangeCat {
             throw PetError.resource("模型窗口的切回内置模型操作")
         }
         guard try snapshot(dt: 0.05) != preview else { throw PetError.metal("切回内置橘猫") }
-        list.selectItem(at: 1)
+        list.selectItem(at: importedIndex)
         list.sendAction(list.action, to: list.target)
         use.performClick(nil)
         guard applyCount == 3, appliedID == id, renderer.externalPet != nil else {
@@ -593,13 +596,20 @@ enum OrangeCat {
             else { throw PetError.resource("外部模型分别保存外观") }
         }
         let activeModel = renderer.externalPet
+        let prepared = try ExternalModelData.read(from: modelFolder)
+        if let activeModel, let anchors = prepared.rig.musicNoteAnchors, anchors.count == 1 {
+            try checkExternalMusicNotes(anchors[0].component, model: activeModel, app: app, renderer: renderer, output: output)
+        }
+        let simplifiedChinese = AppLocalization(.simplifiedChinese)
+        picker.applyLocalization(simplifiedChinese)
         for filename in ["pet.glb", "model.json"] {
+            let existingTitles = Set(list.itemArray.map(\.title))
             let damagedID = try library.install(package)
             let stored = library.root.appendingPathComponent(damagedID.uuidString).appendingPathComponent(filename)
             try Data("damaged".utf8).write(to: stored, options: .atomic)
             let name = filename == "model.json" ? "未知模型（\(damagedID.uuidString.prefix(8))）" : package.name
-            picker.applyLocalization(AppLocalization(.simplifiedChinese))
-            guard let item = list.itemArray.first(where: { $0.title == name || $0.title == "\(name)（已损坏）" }) else {
+            picker.applyLocalization(simplifiedChinese)
+            guard let item = list.itemArray.first(where: { !existingTitles.contains($0.title) && $0.title.hasPrefix(name) }) else {
                 throw PetError.resource("损坏的已导入模型仍列在模型库中")
             }
             list.select(item)
@@ -621,6 +631,7 @@ enum OrangeCat {
                 throw PetError.resource("损坏模型可移除，并保留正在使用的模型")
             }
         }
+        if model.usesCurveArms { try checkCurveArmMotion(prepared, resources: resources, output: output) }
         picker.removeModel(id, name: package.name)
         guard renderer.externalPet == nil, preferences.string(forKey: "activeModel") == nil,
               reopened.items().isEmpty, list.indexOfSelectedItem == 0
@@ -630,6 +641,127 @@ enum OrangeCat {
             try preview.write(to: output.appendingPathComponent("external-idle.png"))
             try key.write(to: output.appendingPathComponent("external-keyboard.png"))
             try mouse.write(to: output.appendingPathComponent("external-mouse.png"))
+        }
+    }
+
+    private static func checkBuiltInYellowDog(_ renderer: PetRenderer, resources: URL, output: URL?) throws {
+        let temporaryRoot = FileManager.default.temporaryDirectory.appendingPathComponent("yellow-dog-smoke-" + UUID().uuidString)
+        let library = ModelLibrary(root: temporaryRoot, resources: resources)
+        let suite = "local.orangecat.yellow-dog-smoke." + UUID().uuidString
+        guard let preferences = UserDefaults(suiteName: suite) else { throw PetError.resource("内置模型测试设置") }
+        defer {
+            preferences.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: temporaryRoot)
+            renderer.useExternalModel(nil)
+        }
+        let app = DesktopApp(settings: preferences, modelLibrary: library, preferredLanguages: { ["zh-CN"] })
+        let dogID = ModelLibrary.yellowDog.id
+        guard try library.package(dogID).name == "小黄狗", library.items().isEmpty else {
+            throw PetError.resource("内置小黄狗资源未随应用打包")
+        }
+        let picker = try ModelPicker(library: library, resources: resources, activeID: nil, keyboard: "64",
+            mouseOnLeft: false, keyboardFacesScreen: false, skin: "orange", components: [],
+            localization: AppLocalization(.simplifiedChinese))
+        picker.onApply = { id, package, prepared in
+            try app.applyModel(id, package: package, prepared: prepared, renderer: renderer)
+        }
+        func views(in view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        let controls = picker.window?.contentView.map(views(in:)) ?? []
+        guard let list = controls.compactMap({ $0 as? NSPopUpButton }).first,
+              let dog = list.item(withTitle: "小黄狗"),
+              let use = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "使用此模型" }),
+              let remove = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "移除模型…" }),
+              list.numberOfItems == 2, !use.isEnabled else { throw PetError.resource("内置模型选项") }
+
+        list.select(dog)
+        list.sendAction(list.action, to: list.target)
+        guard use.isEnabled, remove.isHidden else { throw PetError.resource("小黄狗可以预览和选用") }
+        use.performClick(nil)
+        guard let model = renderer.externalPet, model.visibleComponents.isEmpty,
+              !use.isEnabled, remove.isHidden, library.items().isEmpty,
+              list.titleOfSelectedItem == "小黄狗（使用中）",
+              preferences.string(forKey: "activeModel") == dogID.uuidString else {
+            throw PetError.resource("选用小黄狗并保存默认外观")
+        }
+        let menu = NSMenu()
+        app.buildStatusMenu(menu, renderer: renderer)
+        guard let components = menu.item(withTitle: "外观")?.submenu?.item(withTitle: "组件")?.submenu,
+              let helmet = components.item(withTitle: "头盔") else { throw PetError.resource("小黄狗的组件菜单") }
+        app.toggleComponent(helmet, renderer: renderer)
+        _ = try library.loadModel(dogID, convert: { _ in throw PetError.resource("小黄狗应重用原生缓存") },
+            prepare: renderer.prepareExternalModel)
+        renderer.useExternalModel(nil)
+        DesktopApp(settings: preferences, modelLibrary: library).restoreModelSelection(renderer)
+        guard renderer.externalPet?.visibleComponents == ["helmet"] else { throw PetError.resource("恢复小黄狗及其外观") }
+        if let output, let image = try renderer.snapshot(input: InputFrame()).representation(using: .png, properties: [:]) {
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try image.write(to: output.appendingPathComponent("built-in-yellow-dog.png"))
+        }
+    }
+
+    private static func checkExternalMusicNotes(_ component: String, model: ExternalPet, app: DesktopApp,
+                                               renderer: PetRenderer, output: URL?) throws {
+        let original = model.visibleComponents
+        let components = Set(model.appearance.components.map(\.id))
+        defer { model.selectAppearance(skin: model.selectedSkin, components: Array(original)) }
+        model.selectAppearance(skin: model.selectedSkin, components: Array(components.subtracting([component])))
+        let menu = NSMenu()
+        app.buildStatusMenu(menu, renderer: renderer)
+        guard let item = menu.item(withTitle: "外观")?.submenu?.item(withTitle: "组件")?.submenu?.items.first(where: {
+            ($0.representedObject as? String) == component
+        }), !renderer.hasMusicNoteAnchors else { throw PetError.resource("耳机隐藏时关闭外部模型音符") }
+
+        func frame(music: Bool, sleeping: Bool = false) throws -> Data {
+            guard let png = try renderer.snapshot(input: InputFrame(), dt: 0, music: music, sleeping: sleeping)
+                .representation(using: .png, properties: [:]) else { throw PetError.metal("外部模型音符截图") }
+            return png
+        }
+        guard try frame(music: true) == frame(music: false) else { throw PetError.metal("隐藏的耳机不应显示音符") }
+        app.toggleComponent(item, renderer: renderer)
+        let notes = try frame(music: true)
+        guard renderer.hasMusicNoteAnchors, model.musicNotePositions.count == 2,
+              try notes != frame(music: false), try frame(music: true, sleeping: true) == frame(music: false, sleeping: true)
+        else { throw PetError.metal("可见外部耳机只在清醒并播放音频时显示音符") }
+        if let output { try notes.write(to: output.appendingPathComponent("external-music.png")) }
+        app.toggleComponent(item, renderer: renderer)
+        guard !renderer.hasMusicNoteAnchors else { throw PetError.resource("摘下耳机后停止外部模型音符") }
+    }
+
+    private static func checkCurveArmMotion(_ data: ExternalModelData, resources: URL, output: URL?) throws {
+        let renderer = try PetRenderer(resources: resources)
+        try renderer.selectKeyboard("84")
+        let model = try renderer.prepareExternalModel(data)
+        renderer.useExternalModel(model)
+        let assets = resources.appendingPathComponent("orange-cat")
+        let scene = try MeshAsset("scene", at: assets, device: renderer.device)
+        let keyboard = try MeshAsset("keyboard-84", at: assets, device: renderer.device)
+        let cat = PetMotion()
+        let camera = simd_float4x4.camera(aspect: 440.0 / 360.0)
+        let steps: [(file: String?, input: InputFrame, mouseOnLeft: Bool, dt: Float)] = [
+            (nil, InputFrame(), false, 0.15),
+            ("puppy-keyboard.png", InputFrame(keys: ["KeyA"], presses: ["KeyA"]), false, 0.15),
+            (nil, InputFrame(), false, 0.2),
+            ("puppy-mouse.png", InputFrame(dx: 25, dy: -9, buttons: 1, clicks: 1), false, 0.15),
+            (nil, InputFrame(protected: true), true, 0.20),
+            (nil, InputFrame(keys: ["KeyD"], presses: ["KeyD"], dx: -16), true, 0.15),
+        ]
+        func matches(_ curve: simd_float4x4, paw: SIMD3<Float>, outward: Float) -> Bool {
+            let start = curve.columns.0
+            let reference = PetMotion.armCurve(from: SIMD3(start.x, start.y, start.z), to: paw, outward: outward)
+            return (0..<4).allSatisfy { simd_distance(curve[$0], reference[$0]) < 0.00001 }
+        }
+        for step in steps {
+            let (_, catParts, _, _) = cat.update(input: step.input, dt: step.dt, mouseOnLeft: step.mouseOnLeft,
+                keyboardFacesScreen: false, bubbles: true, scene: scene, keyboard: keyboard, camera: camera,
+                workstationScale: model.workstationScale)
+            let image = try renderer.snapshot(input: step.input, mouseOnLeft: step.mouseOnLeft, dt: step.dt)
+            guard let curves = model.armCurves,
+                  matches(curves.right, paw: catParts[scene.slots["paw0"]!].position, outward: -1),
+                  matches(curves.left, paw: catParts[scene.slots["paw1"]!].position, outward: 1)
+            else { throw PetError.metal("外部模型应与内置橘猫使用相同的前爪轨迹和前肢曲线") }
+            if let output, let file = step.file, let png = image.representation(using: .png, properties: [:]) {
+                try png.write(to: output.appendingPathComponent(file))
+            }
         }
     }
 
@@ -692,7 +824,7 @@ enum OrangeCat {
             idle: nil, sleep: nil, triggerAnimations: .init(bindings: [
                 .init(trigger: .componentShown, component: "headset", clip: 0),
                 .init(trigger: .musicPlaying, component: "headset", clip: 1),
-            ], clips: [clip(1, 2), clip(3, 4)]))
+            ], clips: [clip(1, 2), clip(3, 4)]), musicNoteAnchors: nil)
         let rig = try ExternalModelRig(data, poseLength: 16)
         let worn: Set<String> = ["headset"]
         func frame(_ components: Set<String> = ["headset"], music: Bool = false, sleep: Float = 0) -> Float {

@@ -16,6 +16,8 @@ struct PressBubble {
     let point: SIMD3<Float>
 }
 
+typealias ForepawTransforms = (right: simd_float4x4, left: simd_float4x4)
+
 final class PetMotion {
     private(set) var modelTargets: (right: SIMD3<Float>?, left: SIMD3<Float>?) = (nil, nil)
     private var mouseTarget = SIMD2<Float>.zero
@@ -219,7 +221,7 @@ final class PetMotion {
                     -side * 0.30, foldPaws),
                 translation: paw
             )
-            arms.append(armCurve(from: shoulders[index], to: paw, outward: side))
+            arms.append(Self.armCurve(from: shoulders[index], to: paw, outward: side))
         }
         return (
             SceneFrame(camera: camera, rightArm: arms[0], leftArm: arms[1], tailBend: tailBend,
@@ -244,7 +246,7 @@ final class PetMotion {
             desk[scene.slots["eye\(index)"]!].position.x += 100
             let paw = inverseBody.transform(SIMD3(side * 0.30, 0.57, 0.57))
             desk[scene.slots["paw\(index)"]!] = simd_float4x4(y: -side * 0.30, translation: paw)
-            arms.append(armCurve(from: scene.manifest.shoulders![index], to: paw, outward: side))
+            arms.append(Self.armCurve(from: scene.manifest.shoulders![index], to: paw, outward: side))
         }
         let tailBend = SIMD4<Float>(0.22, 0.72, Float(scene.manifest.tailVertexStart!), Float(scene.manifest.tailVertexCount!))
         return SceneFrame(camera: camera, rightArm: arms[0], leftArm: arms[1], tailBend: tailBend,
@@ -281,7 +283,7 @@ final class PetMotion {
         }
     }
 
-    private func armCurve(from shoulder: SIMD3<Float>, to paw: SIMD3<Float>, outward: Float) -> simd_float4x4 {
+    static func armCurve(from shoulder: SIMD3<Float>, to paw: SIMD3<Float>, outward: Float) -> simd_float4x4 {
         let exit = shoulder + SIMD3(0.19 * outward, -0.14, 0.23)
         let length = simd_distance(paw, shoulder)
         let bend = smoothstep(length, from: 0.08, to: 0.62)

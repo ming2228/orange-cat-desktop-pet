@@ -2,6 +2,8 @@
 
 `orange-cat/` 包含内置橘猫、桌面、鼠标和七种键盘布局。各平台项目可按同一格式读取并打包。macOS 构建直接使用已导出的文件。
 
+`yellow-dog/` 包含内置小黄狗的 `model.json` 和 `pet.glb`，包括四个配件及动作。macOS 打包时复制整个目录到 `Contents/Resources/yellow-dog/`。
+
 `CatKeyboard.icns` 是 macOS 应用图标。打包时复制到 `Contents/Resources/`，由应用的 `Info.plist` 引用。
 
 `src/` 包含模型几何、键盘布局以及外部模型包的校验和动作逻辑。内置场景由 `scripts/export-native-assets.mjs` 导出，外部模型动作模块在打包时编译。
@@ -11,6 +13,7 @@
 ```sh
 npm ci
 node scripts/export-native-assets.mjs
+node scripts/generate-yellow-dog.mjs
 ```
 
 同名 JSON 记录顶点数、索引数、节点变换、父子关系和键帽标签。`.mesh` 按小端序保存顶点与三角形索引。每个顶点占 52 字节，依次保存位置、法线、线性 RGB 和 UV 的 11 个 32 位浮点数，再保存两个无符号 32 位整数，分别为节点编号与材质。第二版格式的材质低 8 位保存渲染样式，中间 16 位保存乘以 10000 后取整的粗糙度，高 8 位保存皮肤图块编号，0 表示沿用网格颜色。尾部的无符号 32 位索引从零开始，不透明三角形的索引排在透明三角形之前。可选组件的索引范围记录在对应节点的 `componentRange` 中。

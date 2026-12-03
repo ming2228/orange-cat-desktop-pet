@@ -75,6 +75,7 @@ final class ExternalPet {
     struct Surface: Codable {
         static let usesVertexFacing: UInt32 = 1 << 2
         static let isDoubleSided: UInt32 = 1 << 3
+        static let preservesColor: UInt32 = 1 << 4
 
         var emissive: SIMD3<Float>
         var roughness: Float
@@ -104,6 +105,7 @@ final class ExternalPet {
         let transparent: Bool
         let doubleSided: Bool
         let usesVertexFacing: Bool
+        let curveArm: ExternalModelData.CurveArm?
         let depthPoints: [DepthPoint]
     }
 
@@ -124,6 +126,8 @@ final class ExternalPet {
     private let rig: ExternalModelRig
     private let layouts: [PrimitiveLayout]
     private let matrixCount: Int
+    let usesCurveArms: Bool
+    var armCurves: ForepawTransforms? { rig.armCurves }
 
     struct PrimitiveLayout {
         let matrixOffset: Int
@@ -136,6 +140,7 @@ final class ExternalPet {
         rig = try ExternalModelRig(data.rig, poseLength: data.poseLength)
         layouts = data.primitives.map { PrimitiveLayout(matrixOffset: $0.matrixOffset, morphOffset: $0.morphOffset) }
         matrixCount = data.matrixCount
+        usesCurveArms = data.primitives.contains { $0.curveArm != nil }
         appearance = data.appearance
         selectedSkin = appearance.defaultSkin
         visibleComponents = Set(appearance.components.filter(\.defaultVisible).map(\.id))
@@ -215,7 +220,7 @@ final class ExternalPet {
                     UInt32(matrixFloats + primitive.morphOffset)), textures: maps,
                 alternateMaps: try primitive.alternateMaps.mapValues { try textureMap($0, sRGB: true) },
                 componentIDs: primitive.componentIDs, surface: surface, transparent: primitive.transparent,
-                doubleSided: primitive.doubleSided, usesVertexFacing: usesVertexFacing,
+                doubleSided: primitive.doubleSided, usesVertexFacing: usesVertexFacing, curveArm: primitive.curveArm,
                 depthPoints: try Self.depthPoints(for: primitive))
         }
         renderedComponents = visibleGeometryComponents(for: visibleComponents)
@@ -298,6 +303,11 @@ final class ExternalPet {
     }
 
     var observesMusic: Bool { rig.observesMusic(visibleComponents: renderedComponents) }
+    var hasMusicNoteAnchors: Bool { rig.visibleMusicNoteAnchors(renderedComponents) != nil }
+    var musicNotePositions: [SIMD3<Float>] {
+        guard let anchors = rig.visibleMusicNoteAnchors(renderedComponents) else { return [] }
+        return rig.musicNotePositions(anchors)
+    }
     var hasPendingComponentAnimation: Bool { rig.hasPendingComponentAnimation }
 
     func selectAppearance(skin: String?, components: [String]?, animateComponentChanges: Bool = false) {
@@ -318,8 +328,9 @@ final class ExternalPet {
     }
 
     func update(right: SIMD3<Float>?, left: SIMD3<Float>?, dt: Float, buffer index: Int, sleepProgress: Float = 0,
-                musicPlaying: Bool = false) {
+                musicPlaying: Bool = false, curvePaws: ForepawTransforms? = nil) {
         rig.update(right: right, left: left, dt: dt, sleep: sleepProgress, musicPlaying: musicPlaying,
+            curvePaws: curvePaws,
             visibleComponents: renderedComponents, primitives: layouts,
             matrixCount: matrixCount, into: poseBuffers[index].contents())
     }

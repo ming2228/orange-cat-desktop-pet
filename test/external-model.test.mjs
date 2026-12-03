@@ -88,6 +88,61 @@ test('base and alternate GLB textures retain independent sampler filters', async
   assert.deepEqual([skinMin, skinMag, wrapS], [1005, 1003, 1001]);
 });
 
+test('preserving authored color is opt-in for individual materials', async () => {
+  const { manifest, binary } = await appearanceFixture();
+  const end = 20 + binary.readUInt32LE(12);
+  const document = JSON.parse(binary.subarray(20, end));
+  document.materials[0].extras = { catKeyboardPreserveColor: true };
+  const model = await loadNativeModel(JSON.stringify(manifest), glb(document, binary.subarray(end + 8)));
+  const marked = model.primitives.filter(primitive => primitive.alternateMaps.some(map => map.id === 'black'));
+  assert.ok(marked.length > 0 && marked.every(primitive => primitive.preserveColor));
+  assert.ok(model.primitives.some(primitive => !primitive.preserveColor));
+});
+
+test('the built-in yellow dog exports a curve mesh for each foreleg', async () => {
+  const directory = new URL('../assets/yellow-dog/', import.meta.url);
+  const manifest = await readFile(new URL('model.json', directory), 'utf8');
+  const binary = await readFile(new URL('pet.glb', directory));
+  const model = await loadNativeModel(manifest, binary);
+  const arms = model.primitives.filter(primitive => primitive.curveArm !== null);
+  assert.deepEqual(arms.map(primitive => primitive.curveArm).sort(), [1, 2]);
+  assert.ok(arms.every(arm => arm.jointCount === 3 && !arm.transparent));
+
+  const end = 20 + binary.readUInt32LE(12);
+  const document = JSON.parse(binary.subarray(20, end));
+  delete document.nodes.find(node => node.extras?.catKeyboardCurveArm === 'left').extras.catKeyboardCurveArm;
+  await assert.rejects(loadNativeModel(manifest, glb(document, binary.subarray(end + 8))), /曲线前肢/);
+});
+
+test('the built-in yellow dog has independent optional accessories and two headphone note anchors', async () => {
+  const directory = new URL('../assets/yellow-dog/', import.meta.url);
+  const manifest = await readFile(new URL('model.json', directory), 'utf8');
+  const binary = await readFile(new URL('pet.glb', directory));
+  const model = await loadNativeModel(manifest, binary);
+  assert.equal(JSON.parse(manifest).name, '小黄狗');
+  assert.deepEqual(model.appearance.components.map(({ id, defaultVisible }) => [id, defaultVisible]), [
+    ['face-mask', false], ['delivery-box', false], ['helmet', false], ['headphones', false],
+  ]);
+
+  const maskParts = model.primitives.filter(primitive => primitive.componentIDs.includes('face-mask'));
+  assert.equal(maskParts.length, 1);
+  assert.equal(maskParts[0].jointCount, 2);
+  for (const id of ['delivery-box', 'helmet', 'headphones']) {
+    const parts = model.primitives.filter(primitive => primitive.componentIDs.includes(id));
+    assert.ok(parts.length > 1);
+    assert.ok(parts.every(primitive => primitive.componentIDs.length === 1));
+  }
+  const [anchors] = model.rigData.musicNoteAnchors;
+  assert.equal(anchors.component, 'headphones');
+  assert.equal(new Set(anchors.nodes).size, 2);
+  assert.ok(anchors.nodes.every(node => model.rigData.nodes[node].parent >= 0));
+
+  const invalid = JSON.parse(manifest);
+  invalid.appearance.components.find(component => component.id === 'headphones')
+    .musicNoteAnchors = ['MusicNoteRight', 'FaceMask'];
+  await assert.rejects(loadNativeModel(JSON.stringify(invalid), binary), /模型外观配置无效/);
+});
+
 test('components bind to the default scene even when another scene shares its nodes', async () => {
   const single = await appearanceFixture();
   const baseline = await loadNativeModel(JSON.stringify(single.manifest), single.binary);

@@ -4,11 +4,11 @@
 
 | 目录 | 用途和内容 |
 | --- | --- |
-| `assets/` | 共享静态资源。`orange-cat/` 存放已导出的内置猫咪、桌面、键盘、鼠标和皮肤贴图。打包时会复制到 App 的 `Contents/Resources/`。 |
+| `assets/` | 共享静态资源。`orange-cat/` 存放内置橘猫、桌面、键盘、鼠标和皮肤贴图，`yellow-dog/` 存放内置小黄狗模型和组件。macOS 打包时复制到 App 的 `Contents/Resources/`。 |
 | `docs/` | 项目使用和开发文档，包括外部模型包格式、制作方法和导入步骤。 |
 | `examples/` | 可直接导入的示例模型。奶油兔示例包含 `model.json` 和 `pet.glb`。 |
 | `macos/` | macOS 原生应用源码和构建配置，包括 Swift/AppKit 界面、Metal 渲染、三语文案和打包入口。 |
-| `scripts/` | 导出内置资源、生成示例模型、打包模型导入模块，以及签名所用的脚本。 |
+| `scripts/` | 导出内置资源、生成小黄狗和示例模型、打包模型导入模块，以及签名所用的脚本。 |
 | `src/` | 定义内置猫咪、键盘和鼠标形状的源码，以及外部模型包的校验和骨骼动作逻辑。内置资源由导出脚本生成到 `assets/`。 |
 | `test/` | 通过 `npm test` 运行的自动化测试，覆盖模型导入、键盘布局、键位标签和模型几何。 |
 
@@ -32,7 +32,9 @@ open "macos/.build/猫咪键盘.app"
 
 在菜单栏选择「外观 → 皮肤」，可以在橘猫、黑猫、白猫和三花猫之间切换。在「外观 → 组件」选择「无麦耳机」或「有麦耳机」，再次点选当前款式即可摘下。内置猫咪会记住皮肤和组件设置。旧版本若同时开启了耳机和耳麦，升级后会选中有麦耳机。
 
-在猫头菜单选择「桌宠模型…」，拖入或选择含 `model.json` 和 `pet.glb` 的模型文件夹。可以预览休息、按键、鼠标和睡觉，再点「导入并使用」。在同一窗口可以切换已导入的模型，或选择「内置橘猫」。模型包格式和奶油兔示例见[模型导入说明](docs/external-models.md)。
+在猫头菜单选择「桌宠模型…」，可以直接预览并选用「内置橘猫」或「小黄狗」。也可以拖入或选择含 `model.json` 和 `pet.glb` 的模型文件夹，预览休息、按键、鼠标和睡觉，再点「导入并使用」。模型包格式及奶油兔示例见[模型导入说明](docs/external-models.md)。
+
+小黄狗的面罩、外卖箱、头盔和耳机默认关闭，可在「外观 → 组件」中切换。戴上耳机后，系统播放音频时会从两侧飘出音符。App 首次加载小黄狗时会缓存原生模型，资源更新后会重新转换一次。
 
 外部模型在导入时转换并保存原生资源。以后启动直接读取转换结果，实时骨骼动作由原生版计算。已有模型会在升级后首次使用时补做一次转换。
 
@@ -52,13 +54,14 @@ open "macos/.build/猫咪键盘.app"
 "macos/.build/猫咪键盘.app/Contents/MacOS/OrangeCat" --smoke-test /tmp/orange-cat-smoke "$PWD/examples/cream-bunny-model"
 ```
 
-共享模型位于 [`assets/orange-cat/`](assets/README.md)。打包将共享资源和外部模型所需的动作脚本一起放入 App。默认打包需要钥匙串中的桌宠本机签名身份。需要其他签名身份时可设置 `ORANGE_CAT_SIGNING_IDENTITY`，临时调试包可显式设为 `-`。
+内置模型位于 [`assets/orange-cat/`](assets/orange-cat/) 和 [`assets/yellow-dog/`](assets/yellow-dog/)。打包将共享资源和模型转换脚本一起放入 App。默认打包需要钥匙串中的桌宠本机签名身份。需要其他签名身份时可设置 `ORANGE_CAT_SIGNING_IDENTITY`，临时调试包可显式设为 `-`。
 
 ## 开发验证
 
 ```sh
 npm test
 node scripts/export-native-assets.mjs
+node scripts/generate-yellow-dog.mjs
 ```
 
 `npm test` 检查模型包、键位和资源生成。重新导出资源后，运行 `npm run build` 更新 App，再运行上面的离屏检查。

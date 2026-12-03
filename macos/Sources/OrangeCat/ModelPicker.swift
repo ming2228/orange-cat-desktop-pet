@@ -1,7 +1,7 @@
 import AppKit
 
 final class ModelPicker: NSWindowController, NSWindowDelegate {
-    private enum Selection: Equatable { case builtIn, installed(UUID), draft }
+    private enum Selection: Equatable { case orangeCat, model(UUID), draft }
     private enum Demo: Int { case idle, keyboard, mouse, sleep }
     private enum Status { case dropHint, preview, applied(String?), removed(String), damaged(Error), error(Error) }
 
@@ -21,11 +21,15 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
     private var message = Status.dropHint
     private weak var folderPanel: NSOpenPanel?
     private var activeID: UUID?
-    private var selection = Selection.builtIn
+    private var selection = Selection.orangeCat
     private var options: [Selection] = []
     private var damagedModels: Set<UUID> = []
     private var draft: (package: ExternalModelPackage, prepared: ExternalModelData)?
-    private var canPreviewSelection: Bool { selection == .builtIn || renderer.externalPet != nil }
+    private var canPreviewSelection: Bool { selection == .orangeCat || renderer.externalPet != nil }
+    private var selectedID: UUID? {
+        if case .model(let id) = selection { return id }
+        return nil
+    }
     private var timer: Timer?
     private var demo = Demo.idle
     private var demoStarted = ProcessInfo.processInfo.systemUptime
@@ -61,7 +65,7 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         renderer.selectComponents(components)
         configureWindow(window)
         applyLocalization(localization)
-        select(activeID.map(Selection.installed) ?? .builtIn)
+        select(activeID.map(Selection.model) ?? .orangeCat)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -152,7 +156,7 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         let builtIn = text("内置橘猫")
         models.removeAllItems()
         models.addItem(withTitle: activeID == nil ? text("%@（使用中）", builtIn) : builtIn)
-        options = [.builtIn]
+        options = [.orangeCat]
         func add(_ title: String, selection: Selection, damaged: Bool = false) {
             var unique = title
             var suffix = 2
@@ -168,11 +172,11 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
             }
             options.append(selection)
         }
-        for item in library.items() {
+        for item in [ModelLibrary.yellowDog] + library.items() {
             let name = displayName(for: item)
             let title = activeID == item.id ? text("%@（使用中）", name) : name
             let damaged = item.name == nil || damagedModels.contains(item.id)
-            add(damaged ? text("%@（已损坏）", title) : title, selection: .installed(item.id), damaged: damaged)
+            add(damaged ? text("%@（已损坏）", title) : title, selection: .model(item.id), damaged: damaged)
         }
         if let draft {
             add(text("%@（待导入）", draft.package.name), selection: .draft)
@@ -181,20 +185,21 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
     }
 
     private func displayName(for item: ModelLibrary.Item) -> String {
-        item.name ?? localization("未知模型（%@）", String(item.id.uuidString.prefix(8)))
+        guard let name = item.name else { return localization("未知模型（%@）", String(item.id.uuidString.prefix(8))) }
+        return item.isBuiltIn ? localization(name) : name
     }
 
     private func select(_ next: Selection) {
         do {
             let model: ExternalPet?
             switch next {
-            case .builtIn: model = nil
-            case .installed(let id):
+            case .orangeCat: model = nil
+            case .model(let id):
                 model = try library.loadModel(id, convert: renderer.convertExternalModel, prepare: renderer.prepareExternalModel)
             case .draft:
                 model = try draft.map { try renderer.prepareExternalModel($0.prepared) }
             }
-            if case .installed(let id) = next, let model {
+            if case .model(let id) = next, let model {
                 damagedModels.remove(id)
                 restoreAppearance(id, model)
             }
@@ -204,7 +209,7 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
             updateActions()
             showStatus(.dropHint)
         } catch {
-            guard case .installed(let id) = next, library.items().contains(where: { $0.id == id }) else {
+            guard case .model(let id) = next, library.items().contains(where: { $0.id == id }) else {
                 models.selectItem(at: options.firstIndex(of: selection) ?? 0)
                 showStatus(.error(error))
                 return
@@ -221,13 +226,13 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
     }
 
     private func updateActions() {
-        let active = activeID.map(Selection.installed) ?? .builtIn
+        let active = activeID.map(Selection.model) ?? .orangeCat
         applyButton.title = localization(selection == .draft ? "导入并使用" : "使用此模型")
         applyButton.isEnabled = canPreviewSelection && selection != active
         modes.isEnabled = canPreviewSelection
         preview.alphaValue = canPreviewSelection ? 1 : 0
         cancelButton.isHidden = draft == nil
-        if case .installed = selection { removeButton.isHidden = false } else { removeButton.isHidden = true }
+        removeButton.isHidden = selectedID == nil || selectedID == ModelLibrary.yellowDog.id
     }
 
     private func showStatus(_ message: Status) {
@@ -296,25 +301,24 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
 
     @objc private func cancel() {
         draft = nil
-        if selection == .draft { select(activeID.map(Selection.installed) ?? .builtIn) }
-        if selection == .draft { select(.builtIn) }
+        if selection == .draft { select(activeID.map(Selection.model) ?? .orangeCat) }
+        if selection == .draft { select(.orangeCat) }
         rebuildList()
         updateActions()
     }
 
     @objc private func apply() {
         guard let onApply, applyButton.isEnabled else { return }
-        let existing: UUID?
-        if case .installed(let id) = selection { existing = id } else { existing = nil }
+        let existing = selectedID
         do {
             let pending = selection == .draft ? draft : nil
             let name = pending?.package.name ?? existing.flatMap { id in
-                library.items().first(where: { $0.id == id })?.name
+                ([ModelLibrary.yellowDog] + library.items()).first(where: { $0.id == id }).map(displayName(for:))
             }
             let id = try onApply(existing, pending?.package, pending?.prepared)
             if selection == .draft { draft = nil }
             activeID = id
-            selection = id.map(Selection.installed) ?? .builtIn
+            selection = id.map(Selection.model) ?? .orangeCat
             rebuildList()
             updateActions()
             showStatus(.applied(name))
@@ -322,7 +326,7 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func confirmRemoval() {
-        guard case .installed(let id) = selection, let window,
+        guard let id = selectedID, let window,
               let item = library.items().first(where: { $0.id == id }) else { return }
         let name = displayName(for: item)
         let alert = NSAlert()
@@ -340,14 +344,14 @@ final class ModelPicker: NSWindowController, NSWindowDelegate {
         do {
             activeID = try onRemove(id)
             damagedModels.remove(id)
-            select(activeID.map(Selection.installed) ?? .builtIn)
-            if selection == .installed(id) { select(.builtIn) }
+            select(activeID.map(Selection.model) ?? .orangeCat)
+            if selection == .model(id) { select(.orangeCat) }
             showStatus(.removed(name))
         } catch { showStatus(.error(error)) }
     }
 
     func refreshAppearance(for id: UUID) {
-        guard selection == .installed(id), let model = renderer.externalPet else { return }
+        guard selectedID == id, let model = renderer.externalPet else { return }
         restoreAppearance(id, model)
     }
 

@@ -43,6 +43,15 @@ function prepareMesh(mesh, matrixOffset, morphOffset) {
     }
   }
   const maps = [material.map, material.normalMap, material.roughnessMap, material.emissiveMap, material.aoMap];
+  const armSide = mesh.userData.catKeyboardCurveArm;
+  const curveArm = armSide === 'right' ? 1 : armSide === 'left' ? 2 : null;
+  if (armSide !== undefined && (
+    curveArm === null || !mesh.isSkinnedMesh || maps.some(Boolean) ||
+    material.transparent || morphCount || geometry.attributes.uv?.itemSize !== 2 ||
+    geometry.attributes.uv.count !== position.count
+  )) {
+    throw new Error('曲线前肢的模型配置无效。');
+  }
   const uvs = maps.map(map => {
     map?.updateMatrix();
     return geometry.attributes[map?.channel ? 'uv' + map.channel : 'uv'];
@@ -90,11 +99,12 @@ function prepareMesh(mesh, matrixOffset, morphOffset) {
     normalScale: material.normalScale?.toArray() ?? [1, 1], occlusion: material.aoMapIntensity ?? 1,
     alphaTest: material.alphaTest, transparent: material.transparent,
     unlit: Boolean(material.isMeshBasicMaterial), doubleSided: material.side === THREE.DoubleSide,
+    preserveColor: material.userData.catKeyboardPreserveColor === true, curveArm,
     emissive: material.emissive?.clone().multiplyScalar(material.emissiveIntensity).toArray() ?? [0, 0, 0],
   };
 }
 
-function exportRig(root, meshes, clips, manifest) {
+function exportRig(root, meshes, clips, manifest, musicNoteAnchors) {
   const nodes = [];
   const ids = new Map();
   root.traverse(node => {
@@ -167,6 +177,9 @@ function exportRig(root, meshes, clips, manifest) {
     idle: animation(clips.find(clip => clip.name === manifest.animations?.idle)),
     sleep: animation(clips.find(clip => clip.name === manifest.animations?.sleep)),
     triggerAnimations,
+    musicNoteAnchors: musicNoteAnchors.map(({ component, anchors }) => ({
+      component, nodes: anchors.map(node => ids.get(node)),
+    })),
   };
 }
 
@@ -259,6 +272,10 @@ export async function loadNativeModel(manifestText, data) {
     primitives.push(primitive);
   });
   if (!meshes.length || matrixCount > 8192) throw new Error('模型没有可用网格，或骨骼总量超过限制。');
+  const curveArms = primitives.map(primitive => primitive.curveArm).filter(arm => arm !== null);
+  if (curveArms.length && (curveArms.length !== 2 || !curveArms.includes(1) || !curveArms.includes(2))) {
+    throw new Error('曲线前肢的模型配置无效。');
+  }
   const pose = new Float32Array(matrixCount * 16 + morphCount);
   const root = new THREE.Matrix4();
   const matrix = new THREE.Matrix4();
@@ -266,7 +283,7 @@ export async function loadNativeModel(manifestText, data) {
   return {
     primitives, matrixCount, poseLength: pose.length, workstationScale: rig.workstationScale,
     appearance: appearance.catalog,
-    rigData: exportRig(rig.root, meshes, parsed.animations, manifest),
+    rigData: exportRig(rig.root, meshes, parsed.animations, manifest, appearance.musicNoteAnchors),
     update(right, left, dt, sleepProgress = 0) {
       if (sleepProgress === 1 && previousProgress === 1) return pose;
       rig.update({ left: left ? new THREE.Vector3(...left) : null,

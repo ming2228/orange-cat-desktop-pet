@@ -31,7 +31,9 @@ final class PetRenderer {
     private(set) var selectedSkin: String
     private var skinTexture: MTLTexture?
     private(set) var visibleComponents = Set<String>()
-    var headphonesVisible: Bool { externalPet == nil && builtInHeadphones }
+    var hasMusicNoteAnchors: Bool {
+        externalPet?.hasMusicNoteAnchors ?? (builtInHeadphones && scene.manifest.musicNoteAnchors?.count == 2)
+    }
     var microphoneHeadphonesVisible: Bool { externalPet == nil && builtInMicrophoneHeadphones }
     private var builtInHeadphones = false
     private var builtInMicrophoneHeadphones = false
@@ -244,7 +246,12 @@ final class PetRenderer {
     }
 
     private func headphoneAnchors(_ body: [simd_float4x4], camera: simd_float4x4, size: CGSize) -> [CGPoint] {
-        guard headphonesVisible, let index = scene.slots["headphones"], let anchors = scene.manifest.musicNoteAnchors
+        if let externalPet {
+            let points = externalPet.musicNotePositions.map { project($0, camera: camera, size: size) }
+            guard points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return [] }
+            return points.sorted { $0.x < $1.x }
+        }
+        guard hasMusicNoteAnchors, let index = scene.slots["headphones"], let anchors = scene.manifest.musicNoteAnchors
         else { return [] }
         return anchors.map { project(body[index].transform($0), camera: camera, size: size) }
     }
@@ -314,11 +321,17 @@ final class PetRenderer {
         pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1
         let model = externalPet
+        let curvePaws: ForepawTransforms? = model?.usesCurveArms == true
+            ? (right: body[scene.slots["paw0"]!], left: body[scene.slots["paw1"]!]) : nil
         model?.update(right: motion.modelTargets.right, left: motion.modelTargets.left,
-            dt: dt, buffer: bufferIndex, sleepProgress: frame.sleepProgress, musicPlaying: musicPlaying)
+            dt: dt, buffer: bufferIndex, sleepProgress: frame.sleepProgress, musicPlaying: musicPlaying, curvePaws: curvePaws)
         let buffer = transformBuffers[bufferIndex]
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         var frame = frame
+        if let curves = model?.armCurves {
+            frame.rightArm = curves.right
+            frame.leftArm = curves.left
+        }
         encoder.setVertexBytes(&frame, length: MemoryLayout<SceneFrame>.stride, index: 1)
         encoder.setFragmentTexture(wood, index: 1)
         encoder.setFragmentTexture(lighting, index: 2)
@@ -374,6 +387,7 @@ final class PetRenderer {
                     let alternate = primitive.alternateMaps[model.selectedSkin]
                     if alternate != nil { surface.textures |= 1 }
                     var morphLayout = primitive.morphLayout
+                    var curveArm = primitive.curveArm?.rawValue ?? 0
                     if primitive.usesVertexFacing {
                         // The shader resolves facing from the weighted vertex transform.
                         encoder.setFrontFacing(.counterClockwise)
@@ -387,6 +401,7 @@ final class PetRenderer {
                     encoder.setVertexBytes(&offset, length: MemoryLayout<UInt32>.stride, index: 3)
                     encoder.setVertexBuffer(primitive.deltas ?? primitive.vertices, offset: 0, index: 4)
                     encoder.setVertexBytes(&morphLayout, length: MemoryLayout<SIMD3<UInt32>>.stride, index: 5)
+                    encoder.setVertexBytes(&curveArm, length: MemoryLayout<UInt32>.stride, index: 6)
                     for (slot, original) in primitive.textures.enumerated() {
                         let map = slot == 0 ? alternate ?? original : original
                         encoder.setFragmentTexture(map.image ?? wood, index: 4 + slot)

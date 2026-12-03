@@ -330,7 +330,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.selectComponents(Set(components))
     }
 
-    private func restoreModelSelection(_ renderer: PetRenderer) {
+    func restoreModelSelection(_ renderer: PetRenderer) {
         guard let saved = settings.string(forKey: Self.activeModel),
               let id = UUID(uuidString: saved) else { return }
         do {
@@ -430,6 +430,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func toggleComponent(_ item: NSMenuItem, renderer: PetRenderer) {
         guard let id = item.representedObject as? String else { return }
+        defer { if !renderer.hasMusicNoteAnchors { content?.clearMusicNotes() } }
         if let model = renderer.externalPet, let activeModelID {
             var components = model.visibleComponents
             if components.remove(id) == nil { components.insert(id) }
@@ -442,7 +443,6 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         renderer.setComponent(id, visible: !renderer.visibleComponents.contains(id))
         settings.set(renderer.visibleComponents.sorted(), forKey: appearanceKey(renderer, "visible-components"))
-        if !renderer.headphonesVisible { content?.clearMusicNotes() }
     }
 
     private func enabled(_ option: Option) -> Bool { settings.bool(forKey: option.rawValue) }
@@ -595,7 +595,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             previousFrame = nil
             framePacer.reset()
         }
-        let canShowMusicNotes = visible && renderer?.headphonesVisible == true
+        let canShowMusicNotes = visible && renderer?.hasMusicNoteAnchors == true
         let observesMusic = canShowMusicNotes || (visible && renderer?.externalPet?.observesMusic == true)
         audioActivity.update(eligible: observesMusic, observeMicrophone: renderer?.microphoneHeadphonesVisible == true, at: now)
         if !canShowMusicNotes { content?.clearMusicNotes() }

@@ -86,12 +86,18 @@ struct ExternalModelRigData: Codable {
         let clips: [Clip]
     }
 
+    struct MusicNoteAnchors: Codable {
+        let component: String
+        let nodes: [Int]
+    }
+
     let nodes: [Node]
     let meshes: [Mesh]
     let arms: [Arm]
     let idle: Clip?
     let sleep: Clip?
     let triggerAnimations: TriggerAnimations?
+    let musicNoteAnchors: [MusicNoteAnchors]?
 
     func validate() throws {
         func contents(_ values: [Float], count: Int) -> Bool { values.count == count && values.allSatisfy(\.isFinite) }
@@ -125,6 +131,11 @@ struct ExternalModelRigData: Codable {
                   Set(shown).count == shown.count, Set(music).count == music.count,
                   animations.bindings.allSatisfy({ animations.clips.indices.contains($0.clip) }),
                   animations.clips.allSatisfy({ $0.duration > 0 && !$0.tracks.isEmpty })
+            else { throw ExternalModelData.invalid }
+        }
+        if let anchors = musicNoteAnchors {
+            guard anchors.count <= 32, Set(anchors.map(\.component)).count == anchors.count,
+                  anchors.allSatisfy({ Set($0.nodes).count == 2 && $0.nodes.count == 2 && $0.nodes.allSatisfy(nodes.indices.contains) })
             else { throw ExternalModelData.invalid }
         }
         for clip in [idle, sleep].compactMap({ $0 }) + (triggerAnimations?.clips ?? []) {
@@ -203,6 +214,7 @@ final class ExternalModelRig {
     private let musicBindings: [Int]
     private var triggerTimes: [Float?]
     private var pose: [Float]
+    private(set) var armCurves: ForepawTransforms?
 
     init(_ data: ExternalModelRigData, poseLength: Int) throws {
         try data.validate()
@@ -243,6 +255,14 @@ final class ExternalModelRig {
         return musicBindings.contains { visibleComponents.contains(animations.bindings[$0].component) }
     }
 
+    func visibleMusicNoteAnchors(_ components: Set<String>) -> ExternalModelRigData.MusicNoteAnchors? {
+        data.musicNoteAnchors?.first { components.contains($0.component) }
+    }
+
+    func musicNotePositions(_ anchors: ExternalModelRigData.MusicNoteAnchors) -> [SIMD3<Float>] {
+        anchors.nodes.map { world[$0].position }
+    }
+
     func updateComponentVisibility(from previous: Set<String>, to visible: Set<String>, animate: Bool) {
         guard let animations = data.triggerAnimations else { return }
         for index in animations.bindings.indices {
@@ -254,6 +274,7 @@ final class ExternalModelRig {
     }
 
     func update(right: SIMD3<Float>?, left: SIMD3<Float>?, dt: Float, sleep: Float, musicPlaying: Bool,
+                curvePaws: ForepawTransforms? = nil,
                 visibleComponents: Set<String>,
                 primitives: [ExternalPet.PrimitiveLayout], matrixCount: Int, into destination: UnsafeMutableRawPointer) {
         if sleep != 1 || lastSleep != 1 {
@@ -262,7 +283,9 @@ final class ExternalModelRig {
             updateTriggeredAnimations(dt: dt, awake: sleep == 0, musicPlaying: musicPlaying,
                 visibleComponents: visibleComponents)
             rebuildWorld()
-            if data.sleep == nil || sleep == 0 {
+            if let curvePaws {
+                applyCurvePaws(curvePaws)
+            } else if data.sleep == nil || sleep == 0 {
                 let step = sleep == 1 ? 1 : dt
                 let leftChanged = solveArm(0, target: sleep > 0 ? nil : left, dt: step)
                 let rightChanged = solveArm(1, target: sleep > 0 ? nil : right, dt: step)
@@ -337,6 +360,21 @@ final class ExternalModelRig {
         for (index, node) in nodes.enumerated() {
             world[index] = node.parent < 0 ? node.transform : world[node.parent] * node.transform
         }
+    }
+
+    private func applyCurvePaws(_ paws: ForepawTransforms) {
+        for (arm, paw) in zip(data.arms, [paws.left, paws.right]) {
+            let wrist = arm.nodes[2]
+            let parent = world[nodes[wrist].parent]
+            let position = simd_inverse(parent).transform(paw.position)
+            nodes[wrist].position = [position.x, position.y, position.z]
+            nodes[wrist].rotation = (Self.rotation(parent).inverse * Self.rotation(paw)).vector.array
+        }
+        rebuildWorld()
+        armCurves = (
+            right: PetMotion.armCurve(from: world[data.arms[1].nodes[0]].position, to: paws.right.position, outward: -1),
+            left: PetMotion.armCurve(from: world[data.arms[0].nodes[0]].position, to: paws.left.position, outward: 1)
+        )
     }
 
     private func solveArm(_ index: Int, target: SIMD3<Float>?, dt: Float) -> Bool {

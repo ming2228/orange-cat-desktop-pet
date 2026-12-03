@@ -28,6 +28,21 @@ struct FragmentInput {
     uint material [[flat]];
 };
 
+static void sampleArm(float4x4 curve, float t, float angle, thread float3& point, thread float3& normal) {
+    float s = 1 - t;
+    float3 a = curve[0].xyz, b = curve[1].xyz, c = curve[2].xyz, d = curve[3].xyz;
+    float3 center = a * s*s*s + b * 3*s*s*t + c * 3*s*t*t + d * t*t*t;
+    float3 tangent = (b - a) * s*s + (c - b) * 2*s*t + (d - c) * t*t;
+    tangent = length_squared(tangent) < 1e-8 ? float3(0, 0, 1) : normalize(tangent);
+    float3 width = cross(float3(0, 1, 0), tangent);
+    width = length_squared(width) < 1e-8 ? float3(1, 0, 0) : normalize(width);
+    float3 depth = cross(tangent, width);
+    float radius = 0.184 - 0.052 * smoothstep(0.0, 1.0, t);
+    float wrist = 1.0 - 0.17 * smoothstep(0.77, 1.0, t);
+    point = center + width * (cos(angle) * radius) + depth * (sin(angle) * radius * wrist);
+    normal = normalize(width * cos(angle) + depth * (sin(angle) / wrist));
+}
+
 vertex FragmentInput petVertex(
     uint index [[vertex_id]],
     const device Vertex* vertices [[buffer(0)]],
@@ -49,20 +64,7 @@ vertex FragmentInput petVertex(
         point.y *= mix(0.20, 1.0, frame.mouthOpening);
     }
     if (style == 3 || style == 4) {
-        float4x4 curve = style == 3 ? frame.rightArm : frame.leftArm;
-        float t = uv.x;
-        float s = 1 - t;
-        float3 a = curve[0].xyz, b = curve[1].xyz, c = curve[2].xyz, d = curve[3].xyz;
-        float3 center = a * s*s*s + b * 3*s*s*t + c * 3*s*t*t + d * t*t*t;
-        float3 tangent = (b - a) * s*s + (c - b) * 2*s*t + (d - c) * t*t;
-        tangent = length_squared(tangent) < 1e-8 ? float3(0, 0, 1) : normalize(tangent);
-        float3 width = cross(float3(0, 1, 0), tangent);
-        width = length_squared(width) < 1e-8 ? float3(1, 0, 0) : normalize(width);
-        float3 depth = cross(tangent, width);
-        float radius = 0.184 - 0.052 * smoothstep(0.0, 1.0, t);
-        float wrist = 1.0 - 0.17 * smoothstep(0.77, 1.0, t);
-        point = center + width * (cos(uv.y) * radius) + depth * (sin(uv.y) * radius * wrist);
-        normal = normalize(width * cos(uv.y) + depth * (sin(uv.y) / wrist));
+        sampleArm(style == 3 ? frame.rightArm : frame.leftArm, uv.x, uv.y, point, normal);
     } else if (style == 5) {
         float flex = max(0.0, (uv.x - 0.18) / 0.82);
         float swing = frame.tailBend.x, curl = frame.tailBend.y;
@@ -210,9 +212,18 @@ vertex ModelVarying externalModelVertex(
     const device float4x4* matrices [[buffer(2)]],
     constant uint& start [[buffer(3)]],
     const device packed_float3* deltas [[buffer(4)]],
-    constant uint3& morph [[buffer(5)]]
+    constant uint3& morph [[buffer(5)]],
+    constant uint& curveArm [[buffer(6)]]
 ) {
     ModelVertex input = vertices[index];
+    if (curveArm != 0) {
+        float3 point, normal;
+        float2 uv(input.baseUV);
+        sampleArm(curveArm == 1 ? frame.rightArm : frame.leftArm, uv.x, uv.y * 6.283185307f, point, normal);
+        return { frame.camera * float4(point, 1), normal, float4(input.color), point, uv,
+                 float2(input.normalUV), float2(input.materialUV), float2(input.emissiveUV),
+                 float2(input.occlusionUV), 0 };
+    }
     uint4 joints = uint4(float4(input.joints)) + start;
     float4 weights(input.weights);
     float4x4 model = matrices[joints.x] * weights.x + matrices[joints.y] * weights.y
@@ -298,7 +309,17 @@ fragment float4 externalModelFragment(
                  * (diffuse + specular * directSpecular(n, v, key, keyDot, rough, dfg));
         color += rimDot * toLinear(float3(228, 222, 255) / 255) * 1.55
                  * (diffuse + specular * directSpecular(n, v, rim, rimDot, rough, dfg));
-        color += surface.emissive * ((surface.textures & 8) ? images[3].sample(imageSamplers[3], input.emissiveUV).rgb : float3(1));
+        float3 emission = surface.emissive
+            * ((surface.textures & 8) ? images[3].sample(imageSamplers[3], input.emissiveUV).rgb : float3(1));
+        if (surface.flags & 16) {
+            const float3 luminance = float3(0.2126, 0.7152, 0.0722);
+            float illumination = dot(color, luminance) / max(dot(base.rgb, luminance), 1e-4);
+            float peak = max(base.r, max(base.g, base.b));
+            // Apply a single lighting factor to the base color to keep its RGB proportions.
+            float gain = min(1.25 * illumination / (0.25 + illumination), 1.0 / max(peak, 1e-4));
+            return float4(toSRGB(saturate(base.rgb * gain + emission)) * alpha, alpha);
+        }
+        color += emission;
     }
     return float4(toSRGB(toneMap(color)) * alpha, alpha);
 }
