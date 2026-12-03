@@ -62,16 +62,25 @@ Pose Motion::update(const Scene &scene, const Scene &keyboard, Input in, float d
             depth = damp(depth, keys.count(p.name) ? .054f : 0, 35, dt);
             board[i].v[13] -= depth;
         }
-    if (bubbles)
+    if (bubbles) {
+        static const std::map<std::string, std::string> windowsKeyLabels = {
+            {"MetaLeft", "Win"}, {"MetaRight", "Win"}, {"AltLeft", "Alt"},      {"AltRight", "Alt"},
+            {"ControlLeft", "Ctrl"}, {"ControlRight", "Ctrl"}, {"ContextMenu", "Menu"},
+        };
         for (auto &code : in.presses) {
             auto it = keyboard.slots.find(code);
             int i = it == keyboard.slots.end() ? boardIndex : it->second;
-            std::string label = keyboard.parts[i].bubble;
-            if (label.empty())
+            std::string label;
+            if (auto mapped = windowsKeyLabels.find(code); mapped != windowsKeyLabels.end())
+                label = mapped->second;
+            else if (!keyboard.parts[i].bubble.empty())
+                label = keyboard.parts[i].bubble;
+            else
                 label = scene.manifest["bubbleLabels"].value(code, code);
             out.bubbles.push_back({label, i == boardIndex ? board[i].position()
                                                           : board[boardIndex].point(board[i].position())});
         }
+    }
     int key = -1;
     for (auto &code : in.keys)
         if (keyboard.slots.count(code))

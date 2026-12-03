@@ -191,9 +191,22 @@ int main(int argc, char **argv) {
         expect(sleep.frame.closedEyes == 1, "Sleep closes eyes");
         expect(sleep.body[scene.slot("head")].position().y < idle.body[scene.slot("head")].position().y,
                "Sleep lowers head");
+        Input shortcut;
+        shortcut.presses = {keyCode(91, RI_KEY_E0, VK_LWIN), keyCode(92, RI_KEY_E0, VK_RWIN),
+                            keyCode(56, 0, VK_MENU), keyCode(56, RI_KEY_E0, VK_MENU),
+                            "ControlLeft", "ControlRight", "ContextMenu", "ShiftLeft", "KeyW", "PrintScreen"};
+        const std::vector<std::string> shortcutLabels = {
+            "Win", "Win", "Alt", "Alt", "Ctrl", "Ctrl", "Menu", "Shift", "W", "Print Screen",
+        };
         for (auto type : {"64", "mac", "84", "87", "100", "104", "108"}) {
             auto k = Scene::load(assets, std::string("keyboard-") + type);
             expect(k.slots.count("KeyW") && k.slots.count("keyboard"), "All keyboard assets valid");
+            Motion shortcutMotion;
+            auto pose = shortcutMotion.update(scene, k, shortcut, 1.f / 30, 0, false, false, true);
+            std::vector<std::string> labels;
+            for (const auto &b : pose.bubbles)
+                labels.push_back(b.label);
+            expect(labels == shortcutLabels, "Windows bubble labels match even for keys missing from the layout");
         }
         auto example = assets.parent_path().parent_path() / "examples" / "cream-bunny-model";
         ExternalPet pet(example);

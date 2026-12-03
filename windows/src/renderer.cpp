@@ -109,10 +109,10 @@ Com<ID3D11ShaderResourceView> Renderer::makeLegends(const json &labels) {
     }
     GdiFlush();
     std::vector<uint8_t> mask(size_t(w) * h);
-    auto b = static_cast<uint8_t *>(pixels);
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-            mask[size_t(h - 1 - y) * w + x] = b[(size_t(y) * w + x) * 4];
+    const auto *bitmapBytes = static_cast<const uint8_t *>(pixels);
+    // The top-down DIB already matches the exported atlas UVs and Direct3D's texture origin.
+    for (size_t i = 0; i < mask.size(); i++)
+        mask[i] = bitmapBytes[i * 4];
     SelectObject(dc, oldFont);
     DeleteObject(font);
     SelectObject(dc, old);
