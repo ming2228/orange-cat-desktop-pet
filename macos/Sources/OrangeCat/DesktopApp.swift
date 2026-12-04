@@ -142,6 +142,37 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshLocalization()
         monitor.refresh()
         buildStatusMenu(menu, renderer: renderer)
+        keepSettingChoicesOpen(in: menu, root: menu)
+    }
+
+    private func keepSettingChoicesOpen(in menu: NSMenu, root: NSMenu) {
+        for item in menu.items {
+            if let child = item.submenu {
+                keepSettingChoicesOpen(in: child, root: root)
+            } else if menu !== root, item.action != nil,
+                      !(item.action == #selector(setPosition(_:)) &&
+                        (item.representedObject as? String) == Position.free.rawValue) {
+                item.view = SettingsMenuRow(item: item) { [weak self, weak root] item in
+                    guard let self, let root, let action = item.action else { return }
+                    NSApp.sendAction(action, to: item.target, from: item)
+                    let updated = NSMenu()
+                    self.buildStatusMenu(updated, renderer: self.renderer)
+                    self.refreshMenuChecks(root, from: updated)
+                }
+            }
+        }
+    }
+
+    private func refreshMenuChecks(_ live: NSMenu, from updated: NSMenu) {
+        for (item, next) in zip(live.items, updated.items) {
+            if let child = item.submenu, let nextChild = next.submenu {
+                refreshMenuChecks(child, from: nextChild)
+            } else if item.action == next.action,
+                      (item.representedObject as? String) == (next.representedObject as? String) {
+                item.state = next.state
+                (item.view as? SettingsMenuRow)?.refresh()
+            }
+        }
     }
 
     private func updateStatusButton() {
@@ -383,6 +414,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showModelPicker() {
         if let modelPicker {
+            if let window = modelPicker.window { centerDialog(window) }
             modelPicker.showWindow(nil)
             return
         }
@@ -403,6 +435,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             picker.onClose = { [weak self] in self?.modelPicker = nil }
             modelPicker = picker
+            if let window = picker.window { centerDialog(window) }
             picker.showWindow(nil)
         } catch { presentError(error) }
     }
@@ -716,6 +749,27 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyPreferences()
     }
 
+    private func centerDialog(_ window: NSWindow) {
+        let cursor = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main else {
+            window.center()
+            return
+        }
+        let frame = window.frame
+        let area = screen.visibleFrame
+        window.setFrameOrigin(NSPoint(
+            x: max(area.minX, min(screen.frame.midX - frame.width / 2, area.maxX - frame.width)),
+            y: max(area.minY, min(screen.frame.midY - frame.height / 2, area.maxY - frame.height))
+        ))
+    }
+
+    private func runCenteredAlert(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        alert.layout()
+        centerDialog(alert.window)
+        alert.window.makeKeyAndOrderFront(nil)
+        return alert.runModal()
+    }
+
     @objc private func changeSize() {
         let dialog = NSAlert()
         dialog.messageText = localization("桌宠大小")
@@ -726,13 +780,13 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         field.frame = NSRect(x: 0, y: 0, width: 130, height: 24)
         dialog.accessoryView = field
         NSApp.activate(ignoringOtherApps: true)
-        guard dialog.runModal() == .alertFirstButtonReturn else { return }
+        guard runCenteredAlert(dialog) == .alertFirstButtonReturn else { return }
         guard let width = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
               (160...1200).contains(width) else {
             let invalid = NSAlert()
             invalid.messageText = localization("请输入 160 到 1200 之间的整数")
             invalid.addButton(withTitle: localization("确定"))
-            invalid.runModal()
+            _ = runCenteredAlert(invalid)
             return
         }
         settings.set(width, forKey: "width")
@@ -778,6 +832,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func presentError(_ error: Error) {
+        statusItem?.menu?.cancelTracking()
         let alert: NSAlert
         if error is PetError || error is ModelImportError {
             alert = NSAlert()
